@@ -29,6 +29,8 @@ namespace BusbarCompressionSystem.Model.Record1
         public float Voltage { set; get; } = 0;
 
         public float TVMaxVoltage { set; get; } = 0;
+        /// <summary>本次 DCW 保压阶段满 2 秒后的最大采样电压，单位 V；ACW、IR 或无有效采样时为空。</summary>
+        public float? DCStableMaxVoltage { set; get; }
         public float TVMaxCurrent { set; get; } = 0;
 
         //public float Pressure_Max { set; get; }

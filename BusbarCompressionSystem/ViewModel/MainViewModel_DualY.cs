@@ -787,6 +787,7 @@ namespace BusbarCompressionSystem.ViewModel
         /// <param name="partNoId">本次测试产品规格编码。</param>
         /// <param name="res">本次接触电阻值，单位沿用 PLC 标定。</param>
         /// <param name="maxVoltage">本次耐压最大电压，单位 V。</param>
+        /// <param name="dcStableMaxVoltage">DCW 进入 Dwell 满 2 秒后的最大电压，单位 V；非 DCW 或无有效采样时为空。</param>
         /// <param name="result">本次耐压判定。</param>
         /// <param name="maxCurrent">本次耐压最大电流，单位 mA。</param>
         /// <param name="tvInfo">带模式前缀的仪器状态文本。</param>
@@ -794,7 +795,7 @@ namespace BusbarCompressionSystem.ViewModel
         /// <param name="testMode">本次测试模式 ACW 或 DCW。</param>
         /// <param name="testedAt">本次仪器测试完成时间。</param>
         private void AppendDualYTestRecord(int stationIndex, long databaseRowId, string sn, string woCode, string partNoId,
-            float res, float maxVoltage, bool result, float maxCurrent, string tvInfo, string meterId, string testMode, DateTime testedAt)
+            float res, float maxVoltage, float? dcStableMaxVoltage, bool result, float maxCurrent, string tvInfo, string meterId, string testMode, DateTime testedAt)
         {
             App.Current.Dispatcher.BeginInvoke(new Action(() =>
             {
@@ -812,6 +813,7 @@ namespace BusbarCompressionSystem.ViewModel
                     },
                     Res = res,
                     TVMaxVoltage = maxVoltage,
+                    DCStableMaxVoltage = dcStableMaxVoltage,
                     TVMaxCurrent = maxCurrent,
                     TVResult = result,
                     TVInfo = tvInfo,
@@ -844,7 +846,7 @@ namespace BusbarCompressionSystem.ViewModel
         /// <param name="testMode">本次测试模式 ACW 或 DCW。</param>
         /// <returns>SQLite 写入和工位会话登记均完成时返回 true。</returns>
         private bool PersistDualYTestAttempt(int stationIndex, string sn, string woCode, string partNoId,
-            float res, float maxVoltage, bool result, float maxCurrent, string tvInfo, string meterId, string testMode)
+            float res, float maxVoltage, bool result, float maxCurrent, string tvInfo, string meterId, string testMode, float? dcStableMaxVoltage = null)
         {
             DateTime testedAt = DateTime.Now;
             long recordId = sqlite.InsertDualYTestAttempt(
@@ -859,11 +861,12 @@ namespace BusbarCompressionSystem.ViewModel
                 maxCurrent,
                 tvInfo,
                 meterId,
-                testedAt);
+                testedAt,
+                dcStableMaxVoltage);
 
             bool registered = RegisterDualYTestAttempt(stationIndex, sn, woCode, partNoId, recordId);
             AppendDualYTestRecord(stationIndex, recordId, sn, woCode, partNoId,
-                res, maxVoltage, result, maxCurrent, tvInfo, meterId, testMode, testedAt);
+                res, maxVoltage, dcStableMaxVoltage, result, maxCurrent, tvInfo, meterId, testMode, testedAt);
 
             if (recordId <= 0)
             {
@@ -1296,7 +1299,7 @@ namespace BusbarCompressionSystem.ViewModel
                 var persistedTvInfo = GetLocalizedTvStatus(row.TVInfo);
                 bool saveOk = MES_ORACLE_DATABASE.MES_ORACLE_DATABASE.SaveBusBarData(
                     stationCode, machineId, partnoid, wocode, sn,
-                    row.TakePhoto1, row.Res, row.TVMaxVoltage, row.TVMaxCurrent, row.TVMeterID, persistedTvInfo, row.TVResult,
+                    row.TakePhoto1, row.Res, row.TVMaxVoltage, row.DCStableMaxVoltage, row.TVMaxCurrent, row.TVMeterID, persistedTvInfo, row.TVResult,
                     row.PressureMax, row.PressureAverage, row.PressureMin, row.PressureResult, row.TakePhoto2, resultstr);
 
                 writeLog($"[双Y后台归档] MES过程数据上传{(saveOk ? "成功" : "失败")}，SN={sn}, WO={wocode}, 模式={row.TestMode}, 结果={resultstr}", !saveOk);

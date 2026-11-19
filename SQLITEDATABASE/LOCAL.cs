@@ -38,6 +38,8 @@ namespace SQLITEDATABASE
             public bool TakePhoto1 { get; set; }
             public float Res { get; set; }
             public float TVMaxVoltage { get; set; }
+            /// <summary>DCW 保压两秒后的最大采样电压，单位 V；历史记录和无有效采样时为空。</summary>
+            public float? DCStableMaxVoltage { get; set; }
             public float TVMaxCurrent { get; set; }
             public string TVMeterID { get; set; }
             public string TVInfo { get; set; }
@@ -519,9 +521,9 @@ namespace SQLITEDATABASE
         /// 构造耐压字段更新片段，统一处理小数点格式和字符串单引号。
         /// 该片段只用于本地 SQLite 电测结果写入，避免中文系统小数逗号或仪表文本中的单引号破坏 SQL。
         /// </summary>
-        private static string BuildTvUpdateSet(float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID)
+        private static string BuildTvUpdateSet(float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID, float? dcStableMaxVoltage)
         {
-            return $"RES={FormatSqlNumber(RES)},TVMAXVOLTAGE={FormatSqlNumber(MaxVoltage)},TVMAXCURRENT={FormatSqlNumber(MaxCurrent)},TVRESULT={(TVResult ? 1 : 0)},TVMeterID='{EscapeSqlLiteral(TVMeterID)}',TVInfo='{EscapeSqlLiteral(TVInfo)}'";
+            return $"RES={FormatSqlNumber(RES)},TVMAXVOLTAGE={FormatSqlNumber(MaxVoltage)},DCW_STABLE_MAX_VOLTAGE={(dcStableMaxVoltage.HasValue ? FormatSqlNumber(dcStableMaxVoltage.Value) : "NULL")},TVMAXCURRENT={FormatSqlNumber(MaxCurrent)},TVRESULT={(TVResult ? 1 : 0)},TVMeterID='{EscapeSqlLiteral(TVMeterID)}',TVInfo='{EscapeSqlLiteral(TVInfo)}'";
         }
 
         /// <summary>
@@ -530,6 +532,17 @@ namespace SQLITEDATABASE
         private static string FormatSqlNumber(float value)
         {
             return value.ToString(CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>读取保压电压，保留历史记录和未采样记录的空值语义。</summary>
+        /// <param name="value">SQLite 电压列原始值，单位 V。</param>
+        /// <returns>可解析的电压；空值或非法值返回 null。</returns>
+        private static float? ParseNullableVoltage(object value)
+        {
+            float parsed;
+            return value != null && value != DBNull.Value &&
+                float.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out parsed)
+                ? parsed : (float?)null;
         }
 
         /// <summary>
@@ -727,7 +740,8 @@ namespace SQLITEDATABASE
         /// <param name="MaxCurrent">测试过程中的最大电流值</param>
         /// <param name="TVInfo">测试状态信息（如"PASS"/"FAIL"）</param>
         /// <param name="TVMeterID">测试仪器编号（标识是哪台耐压仪）</param>
-        public static bool UpdateTV(string WOCODE, string PARTNOID, string SN, float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID)
+        /// <param name="dcStableMaxVoltage">DCW 保压阶段首次进入 Dwell 满 2 秒后的最大电压，单位 V；ACW、IR 或无有效采样时为空。</param>
+        public static bool UpdateTV(string WOCODE, string PARTNOID, string SN, float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID, float? dcStableMaxVoltage = null)
         {
             try
             {
@@ -739,7 +753,7 @@ namespace SQLITEDATABASE
                     return false;
                 }
 
-                string updateSet = BuildTvUpdateSet(RES, MaxVoltage, TVResult, MaxCurrent, TVInfo, TVMeterID);
+                string updateSet = BuildTvUpdateSet(RES, MaxVoltage, TVResult, MaxCurrent, TVInfo, TVMeterID, dcStableMaxVoltage);
                 string tvModePrefix = GetTvModePrefix(TVInfo);
 
                 if (tvModePrefix == "[ACW]" || tvModePrefix == "[DCW]")
@@ -892,12 +906,13 @@ namespace SQLITEDATABASE
         /// <param name="MaxCurrent">最大电流</param>
         /// <param name="TVInfo">测试状态信息（应带[DCW]前缀）</param>
         /// <param name="TVMeterID">测试仪器编号</param>
+        /// <param name="dcStableMaxVoltage">DCW 保压阶段首次进入 Dwell 满 2 秒后的最大电压，单位 V；非 DCW 或无有效采样时为空。</param>
         /// <returns>插入成功返回true</returns>
         public static bool InsertTV_SecondTest(string WOCODE, string PARTNOID, string SN, string STATIONCODE, string EQUIPMENTID,
-            float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID)
+            float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID, float? dcStableMaxVoltage = null)
         {
             return InsertElectricalTestRecord(WOCODE, PARTNOID, SN, STATIONCODE, EQUIPMENTID,
-                RES, MaxVoltage, TVResult, MaxCurrent, TVInfo, TVMeterID, "InsertTV_SecondTest");
+                RES, MaxVoltage, TVResult, MaxCurrent, TVInfo, TVMeterID, "InsertTV_SecondTest", dcStableMaxVoltage);
         }
 
         /// <summary>
@@ -917,9 +932,10 @@ namespace SQLITEDATABASE
         /// <param name="TVInfo">带 ACW/DCW 前缀的仪器状态文本。</param>
         /// <param name="TVMeterID">执行本次测试的耐压仪编号。</param>
         /// <param name="testedAt">仪器完成本次测试的时间，用于界面与数据库统一排序。</param>
+        /// <param name="dcStableMaxVoltage">DCW 保压阶段首次进入 Dwell 满 2 秒后的最大电压，单位 V；非 DCW 或无有效采样时为空。</param>
         /// <returns>插入成功时返回大于 0 的 SQLite 行 ID；失败时返回 0 并写入数据库异常日志。</returns>
         public static long InsertDualYTestAttempt(string WOCODE, string PARTNOID, string SN, string STATIONCODE, string EQUIPMENTID,
-            float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID, DateTime testedAt)
+            float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID, DateTime testedAt, float? dcStableMaxVoltage = null)
         {
             string connectionString = CheckDataBase(WOCODE, PARTNOID, SN);
             if (string.IsNullOrEmpty(connectionString))
@@ -928,8 +944,8 @@ namespace SQLITEDATABASE
                 return 0;
             }
 
-            const string insertSql = "INSERT INTO BusbarCompressionData(PARTNOID,WOCODE,SN,EQUIPMENTID,STATIONCODE,DATETIME,TAKEPHOTO1,RES,TVMAXVOLTAGE,TVMAXCURRENT,TVRESULT,TVMeterID,TVInfo) " +
-                "VALUES(@partNoId,@woCode,@sn,@equipmentId,@stationCode,@testedAt,0,@res,@maxVoltage,@maxCurrent,@tvResult,@tvMeterId,@tvInfo)";
+            const string insertSql = "INSERT INTO BusbarCompressionData(PARTNOID,WOCODE,SN,EQUIPMENTID,STATIONCODE,DATETIME,TAKEPHOTO1,RES,TVMAXVOLTAGE,DCW_STABLE_MAX_VOLTAGE,TVMAXCURRENT,TVRESULT,TVMeterID,TVInfo) " +
+                "VALUES(@partNoId,@woCode,@sn,@equipmentId,@stationCode,@testedAt,0,@res,@maxVoltage,@dcStableMaxVoltage,@maxCurrent,@tvResult,@tvMeterId,@tvInfo)";
 
             for (int retry = 0; retry <= 3; retry++)
             {
@@ -948,6 +964,7 @@ namespace SQLITEDATABASE
                             command.Parameters.AddWithValue("@testedAt", testedAt);
                             command.Parameters.AddWithValue("@res", RES);
                             command.Parameters.AddWithValue("@maxVoltage", MaxVoltage);
+                            command.Parameters.AddWithValue("@dcStableMaxVoltage", (object)dcStableMaxVoltage ?? DBNull.Value);
                             command.Parameters.AddWithValue("@maxCurrent", MaxCurrent);
                             command.Parameters.AddWithValue("@tvResult", TVResult ? 1 : 0);
                             command.Parameters.AddWithValue("@tvMeterId", TVMeterID ?? string.Empty);
@@ -991,7 +1008,7 @@ namespace SQLITEDATABASE
         /// - 插入独立电测行时优先复制同 SN 最近一条非 IR 记录的拍照/压力结果，保证 IR 复用物理列时不反向污染普通耐压上下文。
         /// </summary>
         private static bool InsertElectricalTestRecord(string WOCODE, string PARTNOID, string SN, string STATIONCODE, string EQUIPMENTID,
-            float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID, string source)
+            float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID, string source, float? dcStableMaxVoltage = null)
         {
             try
             {
@@ -1021,8 +1038,8 @@ namespace SQLITEDATABASE
                 }
 
                 // 插入新记录
-                string sqlInsert = $"INSERT INTO BusbarCompressionData(PARTNOID,WOCODE,SN,EQUIPMENTID,STATIONCODE,DATETIME,TAKEPHOTO1,RES,TVMAXVOLTAGE,TVMAXCURRENT,TVRESULT,TVMeterID,TVInfo,PRESSURE_MAX,PRESSURE_AVERAGE,PRESSURE_MIN,PRESSURE_RESULT) " +
-                    $"VALUES('{PARTNOID}','{WOCODE}','{SN}','{EQUIPMENTID}','{STATIONCODE}','{DateTime.Now}',{(takePhoto1 ? 1 : 0)},{RES},{MaxVoltage},{MaxCurrent},{(TVResult ? 1 : 0)},'{TVMeterID}','{TVInfo}',{pressureMax},{pressureAvg},{pressureMin},{(pressureResult ? 1 : 0)})";
+                string sqlInsert = $"INSERT INTO BusbarCompressionData(PARTNOID,WOCODE,SN,EQUIPMENTID,STATIONCODE,DATETIME,TAKEPHOTO1,RES,TVMAXVOLTAGE,DCW_STABLE_MAX_VOLTAGE,TVMAXCURRENT,TVRESULT,TVMeterID,TVInfo,PRESSURE_MAX,PRESSURE_AVERAGE,PRESSURE_MIN,PRESSURE_RESULT) " +
+                    $"VALUES('{PARTNOID}','{WOCODE}','{SN}','{EQUIPMENTID}','{STATIONCODE}','{DateTime.Now}',{(takePhoto1 ? 1 : 0)},{RES},{MaxVoltage},{(dcStableMaxVoltage.HasValue ? FormatSqlNumber(dcStableMaxVoltage.Value) : "NULL")},{MaxCurrent},{(TVResult ? 1 : 0)},'{TVMeterID}','{TVInfo}',{pressureMax},{pressureAvg},{pressureMin},{(pressureResult ? 1 : 0)})";
 
                 int c = excute_sql(sqlInsert, _connstr);
                 if (c > 0)
@@ -1074,7 +1091,7 @@ namespace SQLITEDATABASE
                 }
 
                 string escapedSn = EscapeSqlLiteral(SN);
-                string sql = $"SELECT ID, TAKEPHOTO1, RES, TVMAXVOLTAGE, TVMAXCURRENT, TVMeterID, TVInfo, TVRESULT, PRESSURE_MAX, PRESSURE_AVERAGE, PRESSURE_MIN, PRESSURE_RESULT, TAKEPHOTO2 FROM BusbarCompressionData WHERE sn='{escapedSn}' AND (TVInfo LIKE '[ACW]%' OR TVInfo LIKE '[DCW]%') ORDER BY ID DESC";
+                string sql = $"SELECT ID, TAKEPHOTO1, RES, TVMAXVOLTAGE, DCW_STABLE_MAX_VOLTAGE, TVMAXCURRENT, TVMeterID, TVInfo, TVRESULT, PRESSURE_MAX, PRESSURE_AVERAGE, PRESSURE_MIN, PRESSURE_RESULT, TAKEPHOTO2 FROM BusbarCompressionData WHERE sn='{escapedSn}' AND (TVInfo LIKE '[ACW]%' OR TVInfo LIKE '[DCW]%') ORDER BY ID DESC";
                 DataTable dt = Read(sql, _connstr);
                 if (dt == null || dt.Rows.Count == 0)
                 {
@@ -1101,6 +1118,7 @@ namespace SQLITEDATABASE
                         TakePhoto1 = TryParseDbBool(row["TAKEPHOTO1"]),
                         Res = ParseDbFloat(row["RES"]),
                         TVMaxVoltage = ParseDbFloat(row["TVMAXVOLTAGE"]),
+                        DCStableMaxVoltage = ParseNullableVoltage(row["DCW_STABLE_MAX_VOLTAGE"]),
                         TVMaxCurrent = ParseDbFloat(row["TVMAXCURRENT"]),
                         TVMeterID = row["TVMeterID"]?.ToString() ?? string.Empty,
                         TVInfo = tvInfo,
@@ -1155,7 +1173,7 @@ namespace SQLITEDATABASE
                 }
 
                 string idList = string.Join(",", ids.Select(id => id.ToString(CultureInfo.InvariantCulture)).ToArray());
-                string sql = $"SELECT ID, TAKEPHOTO1, RES, TVMAXVOLTAGE, TVMAXCURRENT, TVMeterID, TVInfo, TVRESULT, PRESSURE_MAX, PRESSURE_AVERAGE, PRESSURE_MIN, PRESSURE_RESULT, TAKEPHOTO2 FROM BusbarCompressionData WHERE sn='{EscapeSqlLiteral(SN)}' AND ID IN ({idList}) AND (TVInfo LIKE '[ACW]%' OR TVInfo LIKE '[DCW]%') ORDER BY ID ASC";
+                string sql = $"SELECT ID, TAKEPHOTO1, RES, TVMAXVOLTAGE, DCW_STABLE_MAX_VOLTAGE, TVMAXCURRENT, TVMeterID, TVInfo, TVRESULT, PRESSURE_MAX, PRESSURE_AVERAGE, PRESSURE_MIN, PRESSURE_RESULT, TAKEPHOTO2 FROM BusbarCompressionData WHERE sn='{EscapeSqlLiteral(SN)}' AND ID IN ({idList}) AND (TVInfo LIKE '[ACW]%' OR TVInfo LIKE '[DCW]%') ORDER BY ID ASC";
                 DataTable table = Read(sql, connectionString);
                 if (table == null || table.Rows.Count == 0)
                 {
@@ -1175,6 +1193,7 @@ namespace SQLITEDATABASE
                         TakePhoto1 = TryParseDbBool(row["TAKEPHOTO1"]),
                         Res = ParseDbFloat(row["RES"]),
                         TVMaxVoltage = ParseDbFloat(row["TVMAXVOLTAGE"]),
+                        DCStableMaxVoltage = ParseNullableVoltage(row["DCW_STABLE_MAX_VOLTAGE"]),
                         TVMaxCurrent = ParseDbFloat(row["TVMAXCURRENT"]),
                         TVMeterID = row["TVMeterID"]?.ToString() ?? string.Empty,
                         TVInfo = tvInfo,
@@ -1219,7 +1238,7 @@ namespace SQLITEDATABASE
                 }
 
                 string escapedSn = EscapeSqlLiteral(SN);
-                string sql = $"SELECT ID, TAKEPHOTO1, RES, TVMAXVOLTAGE, TVMAXCURRENT, TVMeterID, TVInfo, TVRESULT, PRESSURE_MAX, PRESSURE_AVERAGE, PRESSURE_MIN, PRESSURE_RESULT, TAKEPHOTO2 FROM BusbarCompressionData WHERE sn='{escapedSn}' AND (TVInfo LIKE '[ACW]%' OR TVInfo LIKE '[DCW]%' OR TVInfo LIKE '[IR]%') ORDER BY ID DESC";
+                string sql = $"SELECT ID, TAKEPHOTO1, RES, TVMAXVOLTAGE, DCW_STABLE_MAX_VOLTAGE, TVMAXCURRENT, TVMeterID, TVInfo, TVRESULT, PRESSURE_MAX, PRESSURE_AVERAGE, PRESSURE_MIN, PRESSURE_RESULT, TAKEPHOTO2 FROM BusbarCompressionData WHERE sn='{escapedSn}' AND (TVInfo LIKE '[ACW]%' OR TVInfo LIKE '[DCW]%' OR TVInfo LIKE '[IR]%') ORDER BY ID DESC";
                 DataTable dt = Read(sql, _connstr);
                 if (dt == null || dt.Rows.Count == 0)
                 {
@@ -1259,6 +1278,7 @@ namespace SQLITEDATABASE
                         TakePhoto1 = TryParseDbBool(row["TAKEPHOTO1"]),
                         Res = ParseDbFloat(row["RES"]),
                         TVMaxVoltage = ParseDbFloat(row["TVMAXVOLTAGE"]),
+                        DCStableMaxVoltage = ParseNullableVoltage(row["DCW_STABLE_MAX_VOLTAGE"]),
                         TVMaxCurrent = ParseDbFloat(row["TVMAXCURRENT"]),
                         TVMeterID = row["TVMeterID"]?.ToString() ?? string.Empty,
                         TVInfo = tvInfo,
@@ -1681,28 +1701,22 @@ namespace SQLITEDATABASE
                     Directory.CreateDirectory(dir);
                 }
 
-                if (!File.Exists(db))
+                lock (dbFileLocker)
                 {
-                    if (File.Exists(defaultdb))
+                    if (!File.Exists(db))
                     {
+                        if (!File.Exists(defaultdb))
+                        {
+                            UiLog?.Invoke($"模板数据库不存在请复制文件到目录: {defaultdb}");
+                            WriteErrorLog("[数据库异常]CheckDataBase-模板缺失", $"模板数据库不存在: {defaultdb}，无法创建工单数据库", SN, WOCODE);
+                            return string.Empty;
+                        }
                         File.Copy(defaultdb, db);
-                        WriteErrorLog("[数据库信息]CheckDataBase-新建数据库",
-                            $"从模板创建新数据库: {db}", SN, WOCODE);
-                        return $"Data Source={db};Pooling=true;FailIfMissing=false";
+                        WriteErrorLog("[数据库信息]CheckDataBase-新建数据库", $"从模板创建新数据库: {db}", SN, WOCODE);
                     }
-                    else
-                    {
-                        // 模板数据库不存在
-                        // 同步在UI界面提示：模板库缺失时，指导用户把 default.db 复制到指定目录
-                        UiLog?.Invoke($"模板数据库不存在请复制文件到目录: {defaultdb}");
-                        WriteErrorLog("[数据库异常]CheckDataBase-模板缺失",
-                            $"模板数据库不存在: {defaultdb}，无法创建工单数据库", SN, WOCODE);
-                        return string.Empty;
-                    }
-                }
-                else
-                {
-                    return $"Data Source={db};Pooling=true;FailIfMissing=false";
+                    string connectionString = $"Data Source={db};Pooling=true;FailIfMissing=false";
+                    EnsureStableVoltageColumn(connectionString);
+                    return connectionString;
                 }
             }
             catch (Exception ex)
@@ -1712,6 +1726,26 @@ namespace SQLITEDATABASE
             }
 
             return string.Empty;
+        }
+
+        /// <summary>为工单库准备直流保压电压列，历史行保留空值；调用方持有工单库初始化锁。</summary>
+        /// <param name="connectionString">已存在的工单 SQLite 数据库连接串。</param>
+        private static void EnsureStableVoltageColumn(string connectionString)
+        {
+            using (var connection = new SQLiteConnection(connectionString))
+            {
+                connection.Open();
+                using (var timeout = new SQLiteCommand("PRAGMA busy_timeout=3000", connection)) timeout.ExecuteNonQuery();
+                bool found = false;
+                using (var command = new SQLiteCommand("PRAGMA table_info(BusbarCompressionData)", connection))
+                using (var reader = command.ExecuteReader())
+                {
+                    while (reader.Read())
+                        if (string.Equals(Convert.ToString(reader["name"]), "DCW_STABLE_MAX_VOLTAGE", StringComparison.OrdinalIgnoreCase)) found = true;
+                }
+                if (!found)
+                    using (var command = new SQLiteCommand("ALTER TABLE BusbarCompressionData ADD COLUMN DCW_STABLE_MAX_VOLTAGE REAL NULL", connection)) command.ExecuteNonQuery();
+            }
         }
 
         /// <summary>

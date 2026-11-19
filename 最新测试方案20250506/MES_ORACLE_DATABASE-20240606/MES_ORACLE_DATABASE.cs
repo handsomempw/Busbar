@@ -1278,6 +1278,7 @@ namespace MES_ORACLE_DATABASE
         /// <param name="TAKEPHOTO1">前置拍照结果；双Y纯电测行使用 false。</param>
         /// <param name="RES">接触电阻测量值，单位沿用工艺配置。</param>
         /// <param name="TVMAXVOLTAGE">耐压过程最大电压，单位 V。</param>
+        /// <param name="DCW_STABLE_MAX_VOLTAGE">DCW 进入 Dwell 满 2 秒后的最大电压，单位 V；非 DCW 或无有效采样时为空。</param>
         /// <param name="TVMAXCURRENT">耐压过程最大电流，单位 mA。</param>
         /// <param name="TVMETERID">执行本次耐压测试的仪器编号。</param>
         /// <param name="TVINFO">带 ACW/DCW/IR 模式前缀的仪器结果信息。</param>
@@ -1290,15 +1291,16 @@ namespace MES_ORACLE_DATABASE
         /// <param name="RESULT">产品本轮流程综合结果。</param>
         /// <returns>MES 插入成功时返回 true。</returns>
         public static bool SaveBusBarData(string STATIONCODE, string EQUIPMENTID, string PARTNOID, string WOCODE, string SN,
-           bool TAKEPHOTO1, float RES, float TVMAXVOLTAGE, float TVMAXCURRENT, string TVMETERID, string TVINFO, bool TVRESULT,
+           bool TAKEPHOTO1, float RES, float TVMAXVOLTAGE, float? DCW_STABLE_MAX_VOLTAGE, float TVMAXCURRENT, string TVMETERID, string TVINFO, bool TVRESULT,
            UInt32 PRESSURE_MAX, UInt32 PRESSURE_AVERAGE, UInt32 PRESSURE_MIN, bool PRESSURE_RESULT,
            bool TAKEPHOTO2, string RESULT)
         {
             try
             {
-                string sql = $"INSERT INTO SCADA_MES.\"BusbarCompressionData\" (STATIONCODE, EQUIPMENTID, PARTNOID, WOCODE, SN, TAKEPHOTO1, RES, TVMAXVOLTAGE, TVMAXCURRENT, TVMETERID, TVINFO, TVRESULT, PRESSURE_MAX, PRESSURE_AVERAGE, PRESSURE_MIN, PRESSURE_RESULT, TAKEPHOTO2,  RESULT) VALUES " +
+                string stableVoltage = DCW_STABLE_MAX_VOLTAGE.HasValue ? DCW_STABLE_MAX_VOLTAGE.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) : "NULL";
+                string sql = $"INSERT INTO SCADA_MES.\"BusbarCompressionData\" (STATIONCODE, EQUIPMENTID, PARTNOID, WOCODE, SN, TAKEPHOTO1, RES, TVMAXVOLTAGE, DCW_STABLE_MAX_VOLTAGE, TVMAXCURRENT, TVMETERID, TVINFO, TVRESULT, PRESSURE_MAX, PRESSURE_AVERAGE, PRESSURE_MIN, PRESSURE_RESULT, TAKEPHOTO2, RESULT) VALUES " +
                     $"('{STATIONCODE}', '{EQUIPMENTID}', '{PARTNOID}', '{WOCODE}','{SN}', " +
-                    $"{(TAKEPHOTO1?1:0)}, {RES},{TVMAXVOLTAGE}, {TVMAXCURRENT},'{TVMETERID}','{TVINFO}',{(TVRESULT?1:0)}," +
+                    $"{(TAKEPHOTO1?1:0)}, {RES},{TVMAXVOLTAGE}, {stableVoltage}, {TVMAXCURRENT},'{TVMETERID}','{TVINFO}',{(TVRESULT?1:0)}," +
                     $"{PRESSURE_MAX}, {PRESSURE_AVERAGE},{PRESSURE_MIN}, {(PRESSURE_RESULT ? 1 : 0)}," +
                     $"{(TAKEPHOTO2 ? 1 : 0)}, '{RESULT}')";
 

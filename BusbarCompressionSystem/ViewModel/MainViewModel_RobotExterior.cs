@@ -311,7 +311,7 @@ namespace BusbarCompressionSystem.ViewModel
                 var persistedTvInfo = GetLocalizedTvStatus(row.TVInfo);
                 bool saveOk = MES_ORACLE_DATABASE.MES_ORACLE_DATABASE.SaveBusBarData(
                     stationCode, machineId, partnoid, wocode, sn,
-                    row.TakePhoto1, row.Res, row.TVMaxVoltage, row.TVMaxCurrent, row.TVMeterID, persistedTvInfo, row.TVResult,
+                    row.TakePhoto1, row.Res, row.TVMaxVoltage, row.DCStableMaxVoltage, row.TVMaxCurrent, row.TVMeterID, persistedTvInfo, row.TVResult,
                     row.PressureMax, row.PressureAverage, row.PressureMin, row.PressureResult, row.TakePhoto2, resultstr);
 
                 writeLog($"[{stageTag}] MES过程数据上传{(saveOk ? "成功" : "失败")}，SN={sn}, WO={wocode}, 模式={row.TestMode}, TVInfo={persistedTvInfo}, 结果={resultstr}", !saveOk);
@@ -697,6 +697,7 @@ namespace BusbarCompressionSystem.ViewModel
                     false,
                     resultContext.ContactResistance,
                     resultContext.IrResistance,
+                    null,
                     resultContext.IrLeakCurrent,
                     resultContext.IrMeterId,
                     persistedTvInfo,
@@ -1007,7 +1008,7 @@ namespace BusbarCompressionSystem.ViewModel
                             var persistedTvInfo = GetLocalizedTvStatus(pi.TVInfo);
                             MES_ORACLE_DATABASE.MES_ORACLE_DATABASE.SaveBusBarData(
                                DataModel.Settingmodel.SETTING_DATA.StationCode, DataModel.Settingmodel.SETTING_DATA.MachineID, pi.Productinfo.PartNOID, pi.Productinfo.WOCODE, pi.Productinfo.SN,
-                                pi.TakePhoto1, pi.Res, pi.TVMaxVoltage, pi.TVMaxCurrent, pi.TVMeterID, persistedTvInfo, pi.TVResult,
+                                pi.TakePhoto1, pi.Res, pi.TVMaxVoltage, pi.DCStableMaxVoltage, pi.TVMaxCurrent, pi.TVMeterID, persistedTvInfo, pi.TVResult,
                                 pi.Pressure_Max, pi.Pressure_Average, pi.Pressure_Min, pi.Pressure_Result, pi.AppearanceInspection, resultstr);
                         }
                         #endregion
@@ -1300,7 +1301,7 @@ namespace BusbarCompressionSystem.ViewModel
                             var persistedTvInfo = GetLocalizedTvStatus(pi.TVInfo);
                             MES_ORACLE_DATABASE.MES_ORACLE_DATABASE.SaveBusBarData(
                             DataModel.Settingmodel.SETTING_DATA.StationCode2, DataModel.Settingmodel.SETTING_DATA.MachineID, pi.Productinfo.PartNOID, pi.Productinfo.WOCODE, pi.Productinfo.SN,
-                            pi.TakePhoto1, pi.Res, pi.TVMaxVoltage, pi.TVMaxCurrent, pi.TVMeterID, persistedTvInfo, pi.TVResult,
+                            pi.TakePhoto1, pi.Res, pi.TVMaxVoltage, pi.DCStableMaxVoltage, pi.TVMaxCurrent, pi.TVMeterID, persistedTvInfo, pi.TVResult,
                             pi.Pressure_Max, pi.Pressure_Average, pi.Pressure_Min, pi.Pressure_Result, pi.AppearanceInspection, resultstr);
                         }
                         #endregion

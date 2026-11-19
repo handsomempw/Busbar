@@ -617,6 +617,7 @@
                     <DataGridTextColumn Header="拍照留底" Binding="{Binding TakePhoto1}"></DataGridTextColumn>
                     <DataGridTextColumn Header="TV结果" Binding="{Binding TVResult}"></DataGridTextColumn>
                     <DataGridTextColumn Header="TV最大电压" Binding="{Binding TVMaxVoltage}"></DataGridTextColumn>
+                    <DataGridTextColumn Header="直流稳定段最大电压(V)" Binding="{Binding DCStableMaxVoltageDisplay}"></DataGridTextColumn>
                     <DataGridTextColumn Header="TV最大电流" Binding="{Binding TVMaxCurrent}"></DataGridTextColumn>
                     <DataGridTextColumn Header="TV信息" Binding="{Binding TVInfo}"></DataGridTextColumn>
                     <DataGridTextColumn Header="TV仪器编号" Binding="{Binding TVMeterID}"></DataGridTextColumn>

@@ -1233,7 +1233,7 @@ namespace BusbarCompressionSystem.ViewModel
                     errDisplay = "合格";
                 }
                 WriteElectricalDiagLog(normSn,
-                    $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}\t【会话结束】会话ID={sessionId}\t成功={(r.Success ? "是" : "否")}\t说明={errDisplay}\t过程串长度={r.Recordstr?.Length ?? 0}");
+                    $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}\t【会话结束】会话ID={sessionId}\t成功={(r.Success ? "是" : "否")}\t说明={errDisplay}\t直流稳定段最大电压(V)={(r.DCStableMaxVoltage.HasValue ? r.DCStableMaxVoltage.Value.ToString(CultureInfo.InvariantCulture) : "NULL")}\t过程串长度={r.Recordstr?.Length ?? 0}");
                 return r;
             }
             finally
@@ -2257,6 +2257,7 @@ namespace BusbarCompressionSystem.ViewModel
             DataModel.Processmodel.TVTestTestModel1.Res = res;
 
             DataModel.Processmodel.TVTestTestModel1.TVMaxVoltage = 0;
+            DataModel.Processmodel.TVTestTestModel1.DCStableMaxVoltage = null;
             DataModel.Processmodel.TVTestTestModel1.TVMaxCurrent = 0;
 
             // 清空上一次测试残留，避免本次启动失败时沿用旧信息导致“结果/说明”不一致
@@ -2303,7 +2304,8 @@ namespace BusbarCompressionSystem.ViewModel
                     DataModel.Processmodel.TVTestTestModel1.TVMaxCurrent,
                     localizedTvInfo1,
                     DataModel.Settingmodel.SETTING_DATA.TVMeterID1,
-                    testType);
+                    testType,
+                    dcStableMaxVoltage: r.DCStableMaxVoltage);
             }
             else
             {
@@ -2319,7 +2321,8 @@ namespace BusbarCompressionSystem.ViewModel
                         r.Success,
                         DataModel.Processmodel.TVTestTestModel1.TVMaxCurrent,
                         localizedTvInfo1,
-                        DataModel.Settingmodel.SETTING_DATA.TVMeterID1);
+                        DataModel.Settingmodel.SETTING_DATA.TVMeterID1,
+                        r.DCStableMaxVoltage);
                     writeLog($"[耐压1-{testType}] 双测模式第二次测试，插入新记录");
                 }
                 else
@@ -2330,7 +2333,8 @@ namespace BusbarCompressionSystem.ViewModel
                         r.Success,
                         DataModel.Processmodel.TVTestTestModel1.TVMaxCurrent,
                         localizedTvInfo1,
-                        DataModel.Settingmodel.SETTING_DATA.TVMeterID1);
+                        DataModel.Settingmodel.SETTING_DATA.TVMeterID1,
+                        r.DCStableMaxVoltage);
                 }
 
                 updatetv(sn, res,
@@ -2339,7 +2343,8 @@ namespace BusbarCompressionSystem.ViewModel
                     DataModel.Processmodel.TVTestTestModel1.TVMaxCurrent,
                     localizedTvInfo1,
                     DataModel.Settingmodel.SETTING_DATA.TVMeterID1,
-                    testType);
+                    testType,
+                    dcStableMaxVoltage: r.DCStableMaxVoltage);
             }
             
             if (!updateTvResult)
@@ -2487,6 +2492,7 @@ namespace BusbarCompressionSystem.ViewModel
                 DataModel.Processmodel.TVTestTestModel1.TVMaxCurrent,
                 localizedTvInfo1,
                 DataModel.Settingmodel.SETTING_DATA.TVMeterID1
+                , r.DCStableMaxVoltage
                 );
             if (!updateTvResult)
             {
@@ -2501,6 +2507,7 @@ namespace BusbarCompressionSystem.ViewModel
                 localizedTvInfo1,
                 DataModel.Settingmodel.SETTING_DATA.TVMeterID1,
                 DataModel.Processmodel.CurrentTV1TestModeDisplay
+                , dcStableMaxVoltage: r.DCStableMaxVoltage
                 );
 
             //if (r.Success)
@@ -2674,6 +2681,7 @@ namespace BusbarCompressionSystem.ViewModel
             DataModel.Processmodel.TVTestTestModel2.Res = res;
 
             DataModel.Processmodel.TVTestTestModel2.TVMaxVoltage = 0;
+            DataModel.Processmodel.TVTestTestModel2.DCStableMaxVoltage = null;
             DataModel.Processmodel.TVTestTestModel2.TVMaxCurrent = 0;
 
             // 清空上一次测试残留，避免本次启动失败时沿用旧信息导致“结果/说明”不一致
@@ -2720,7 +2728,8 @@ namespace BusbarCompressionSystem.ViewModel
                     DataModel.Processmodel.TVTestTestModel2.TVMaxCurrent,
                     localizedTvInfo2,
                     DataModel.Settingmodel.SETTING_DATA.TVMeterID2,
-                    testType);
+                    testType,
+                    dcStableMaxVoltage: r.DCStableMaxVoltage);
             }
             else
             {
@@ -2736,7 +2745,8 @@ namespace BusbarCompressionSystem.ViewModel
                         r.Success,
                         DataModel.Processmodel.TVTestTestModel2.TVMaxCurrent,
                         localizedTvInfo2,
-                        DataModel.Settingmodel.SETTING_DATA.TVMeterID2);
+                        DataModel.Settingmodel.SETTING_DATA.TVMeterID2,
+                        r.DCStableMaxVoltage);
                     writeLog($"[耐压2-{testType}] 双测模式第二次测试，插入新记录");
                 }
                 else
@@ -2747,7 +2757,8 @@ namespace BusbarCompressionSystem.ViewModel
                         r.Success,
                         DataModel.Processmodel.TVTestTestModel2.TVMaxCurrent,
                         localizedTvInfo2,
-                        DataModel.Settingmodel.SETTING_DATA.TVMeterID2);
+                        DataModel.Settingmodel.SETTING_DATA.TVMeterID2,
+                        r.DCStableMaxVoltage);
                 }
 
                 updatetv(sn, res,
@@ -2756,7 +2767,8 @@ namespace BusbarCompressionSystem.ViewModel
                     DataModel.Processmodel.TVTestTestModel2.TVMaxCurrent,
                     localizedTvInfo2,
                     DataModel.Settingmodel.SETTING_DATA.TVMeterID2,
-                    testType);
+                    testType,
+                    dcStableMaxVoltage: r.DCStableMaxVoltage);
             }
             
             if (!updateTvResult)
@@ -2841,6 +2853,7 @@ namespace BusbarCompressionSystem.ViewModel
                DataModel.Processmodel.TVTestTestModel2.TVMaxCurrent,
                localizedTvInfo2,
                DataModel.Settingmodel.SETTING_DATA.TVMeterID2
+               , r.DCStableMaxVoltage
                );
             if (!updateTvResult)
             {
@@ -2854,6 +2867,7 @@ namespace BusbarCompressionSystem.ViewModel
                 localizedTvInfo2,
                 DataModel.Settingmodel.SETTING_DATA.TVMeterID2,
                 DataModel.Processmodel.CurrentTV2TestModeDisplay
+                , dcStableMaxVoltage: r.DCStableMaxVoltage
 
                 );
 
@@ -3013,6 +3027,7 @@ namespace BusbarCompressionSystem.ViewModel
             DataModel.Processmodel.TVTestTestModel3.Res = res;
 
             DataModel.Processmodel.TVTestTestModel3.TVMaxVoltage = 0;
+            DataModel.Processmodel.TVTestTestModel3.DCStableMaxVoltage = null;
             DataModel.Processmodel.TVTestTestModel3.TVMaxCurrent = 0;
 
             // 清空上一次测试残留，避免本次启动失败时沿用旧信息导致“结果/说明”不一致
@@ -3057,7 +3072,8 @@ namespace BusbarCompressionSystem.ViewModel
                     r.Success,
                     DataModel.Processmodel.TVTestTestModel3.TVMaxCurrent,
                     localizedTvInfo3,
-                    DataModel.Settingmodel.SETTING_DATA.TVMeterID3);
+                    DataModel.Settingmodel.SETTING_DATA.TVMeterID3,
+                    r.DCStableMaxVoltage);
                 writeLog($"[耐压3-{testType}] 双测模式第二次测试，插入新记录");
             }
             else
@@ -3068,7 +3084,8 @@ namespace BusbarCompressionSystem.ViewModel
                     r.Success,
                     DataModel.Processmodel.TVTestTestModel3.TVMaxCurrent,
                     localizedTvInfo3,
-                    DataModel.Settingmodel.SETTING_DATA.TVMeterID3);
+                    DataModel.Settingmodel.SETTING_DATA.TVMeterID3,
+                    r.DCStableMaxVoltage);
             }
 
             if (!updateTvResult)
@@ -3083,7 +3100,8 @@ namespace BusbarCompressionSystem.ViewModel
                 DataModel.Processmodel.TVTestTestModel3.TVMaxCurrent,
                 localizedTvInfo3,
                 DataModel.Settingmodel.SETTING_DATA.TVMeterID3,
-                testType);
+                testType,
+                dcStableMaxVoltage: r.DCStableMaxVoltage);
 
             if (!r.Success)
             {
@@ -3471,7 +3489,7 @@ namespace BusbarCompressionSystem.ViewModel
         /// </summary>
         /// <param name="SN">产品序列号，用于在集合中定位记录。</param>
         private void updatetv(string SN, float res, float maxvoltage, bool result, float maxcurrent, string tvinfo, string tvmeterid, string testMode,
-                              string fallbackWocode = null, string fallbackPartnoid = null)
+                              string fallbackWocode = null, string fallbackPartnoid = null, float? dcStableMaxVoltage = null)
         {
             App.Current.Dispatcher.BeginInvoke(new Action(() =>
             {
@@ -3579,6 +3597,7 @@ namespace BusbarCompressionSystem.ViewModel
                         target.TestMode = testMode;
                         target.Res = res;
                         target.TVMaxVoltage = maxvoltage;
+                        target.DCStableMaxVoltage = dcStableMaxVoltage;
                         target.TVMaxCurrent = maxcurrent;
                         target.TVResult = result;
                         target.TVInfo = tvinfo;

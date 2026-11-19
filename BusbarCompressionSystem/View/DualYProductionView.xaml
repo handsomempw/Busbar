@@ -289,6 +289,7 @@
                     <DataGridTextColumn Header="模式" Binding="{Binding TestMode}" Width="50"/>
                     <DataGridTextColumn Header="耐压结果" Binding="{Binding TVResultDisplay}" Width="64"/>
                     <DataGridTextColumn Header="电压(V)" Binding="{Binding TVMaxVoltageDisplay}" Width="70"/>
+                    <DataGridTextColumn Header="直流稳定段最大电压(V)" Binding="{Binding DCStableMaxVoltageDisplay}" Width="142"/>
                     <DataGridTextColumn Header="电流(mA)" Binding="{Binding TVMaxCurrentDisplay}" Width="74"/>
                     <DataGridTextColumn Header="阻值" Binding="{Binding ResDisplay}" Width="62"/>
                     <DataGridTextColumn Header="压力均值" Binding="{Binding PressureAverageDisplay}" Width="72"/>

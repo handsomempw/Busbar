@@ -15,6 +15,7 @@ namespace BusbarCompressionSystem.Model.Record
         private long _databaseRowId;
         private float _res;
         private float _tvMaxVoltage;
+        private float? _dcStableMaxVoltage;
         private float _tvMaxCurrent;
         private bool _tvResult;
         private DateTime _dateTime = DateTime.Now;
@@ -108,6 +109,19 @@ namespace BusbarCompressionSystem.Model.Record
                 if (Set(ref _tvMaxCurrent, value))
                 {
                     RaiseElectricalDisplayPropertiesChanged();
+                }
+            }
+        }
+
+        /// <summary>本条 DCW 记录在 Dwell 首次采样满 2 秒后的最大电压，单位 V；历史行和非 DCW 行为空。</summary>
+        public float? DCStableMaxVoltage
+        {
+            get { return _dcStableMaxVoltage; }
+            set
+            {
+                if (Set(ref _dcStableMaxVoltage, value))
+                {
+                    RaisePropertyChanged(() => DCStableMaxVoltageDisplay);
                 }
             }
         }
@@ -257,6 +271,7 @@ namespace BusbarCompressionSystem.Model.Record
                     || !string.IsNullOrWhiteSpace(TVInfo)
                     || !string.IsNullOrWhiteSpace(TVMeterID)
                     || TVMaxVoltage != 0
+                    || DCStableMaxVoltage.HasValue
                     || TVMaxCurrent != 0;
             }
         }
@@ -269,6 +284,9 @@ namespace BusbarCompressionSystem.Model.Record
 
         [XmlIgnore]
         public string TVMaxCurrentDisplay => HasElectricalResult ? TVMaxCurrent.ToString("0.###") : "--";
+
+        [XmlIgnore]
+        public string DCStableMaxVoltageDisplay => DCStableMaxVoltage.HasValue ? DCStableMaxVoltage.Value.ToString("0.###") : "--";
 
         [XmlIgnore]
         public string ResDisplay => HasElectricalResult ? Res.ToString("0.###") : "--";
@@ -291,6 +309,7 @@ namespace BusbarCompressionSystem.Model.Record
             RaisePropertyChanged(() => TVResultDisplay);
             RaisePropertyChanged(() => TVMaxVoltageDisplay);
             RaisePropertyChanged(() => TVMaxCurrentDisplay);
+            RaisePropertyChanged(() => DCStableMaxVoltageDisplay);
             RaisePropertyChanged(() => ResDisplay);
         }
 

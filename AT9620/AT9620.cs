@@ -710,6 +710,7 @@ namespace AT9620
         /// - 超时仍按理论总时长 +2s 兜底。
         /// - 通信异常与超时属上位机单方面收工：退出前先发 FUNCtion:STOP，避免仅断 TCP 后仪器仍加压、
         ///   而 PLC 已按流程完成推进下一件。已知结束态由仪器自行收束，不再重复 STOP。
+        /// - DCW 稳定段电压仅在收到可信结束态时返回；通信异常、超时和启动失败保留空值。
         /// - 本方法不写 PLC、不落库。
         /// </summary>
         /// <returns>
@@ -783,6 +784,9 @@ namespace AT9620
             float lastSampleV = 0, lastSampleI = 0, lastSampleT = 0;
             string lastSampleStatus = null;
             double lastSampleElapsedPc = 0;
+            var dwellClock = Stopwatch.StartNew();
+            var dcStableVoltage = new DcStableVoltageAccumulator();
+            bool hasTrustedTerminalStatus = false;
 
             void TryDiagLastSample()
             {
@@ -860,6 +864,12 @@ namespace AT9620
                         var cur = resultTVProcess.Value.Current;
                         var instrT = resultTVProcess.Value.Time;
 
+                        if (TVParameter.TestMode == TestMode.DCW)
+                        {
+                            dcStableVoltage.AddSample(st, v, dwellClock.Elapsed.TotalSeconds);
+                            if (st == "Ramp Down" || IsKnownTerminalStatus(st)) dcStableVoltage.EndDwell();
+                        }
+
                         // 触发数据接收事件，通知上层应用更新界面显示
                         DataReceived.Invoke(this, new AT9620EventArgs()
                         {
@@ -881,6 +891,7 @@ namespace AT9620
                         {
                             unknownStatusStreak = 0;
                             RecordTrustedSample(st, v, cur, instrT, elapsedPc);
+                            hasTrustedTerminalStatus = true;
 
                             if (string.Equals(st, "PASS", StringComparison.OrdinalIgnoreCase))
                             {
@@ -956,6 +967,7 @@ namespace AT9620
             //if(!r.Success)
             //{
             r.Recordstr = strrecord;
+            r.DCStableMaxVoltage = hasTrustedTerminalStatus ? dcStableVoltage.MaxVoltage : null;
             //}
 
             // 返回测试结果
@@ -1262,6 +1274,44 @@ namespace AT9620
         public string Error { get; set; }
         public string Recordstr { set; get; }
 
+        /// <summary>直流保压首次采样满 2 秒后的最大采样电压，单位 V；未取得有效采样时为空。</summary>
+        public float? DCStableMaxVoltage { get; set; }
+
+    }
+
+    /// <summary>统计一次 DCW 测试中首次收到 Dwell 后满 2 秒至离开 Dwell 的最大有效电压。</summary>
+    public sealed class DcStableVoltageAccumulator
+    {
+        private double? dwellStartedSeconds;
+        private bool dwellEnded;
+
+        /// <summary>符合统计窗口的最大电压，单位 V；尚无有效值时为空。</summary>
+        public float? MaxVoltage { get; private set; }
+
+        /// <summary>按仪器阶段与上位机单调时钟接收一次采样，用于本次直流耐压追溯。</summary>
+        /// <param name="status">仪器 Fetch 阶段原文。</param>
+        /// <param name="voltage">仪器电压采样，单位 V。</param>
+        /// <param name="elapsedSeconds">本次测试单调时钟时间，单位秒。</param>
+        public void AddSample(string status, float voltage, double elapsedSeconds)
+        {
+            if (dwellEnded) return;
+            if (status == "Ramp Down")
+            {
+                dwellEnded = true;
+                return;
+            }
+            if (status != "Dwell") return;
+            if (!dwellStartedSeconds.HasValue) dwellStartedSeconds = elapsedSeconds;
+            if (elapsedSeconds - dwellStartedSeconds.Value < 2 || float.IsNaN(voltage) ||
+                float.IsInfinity(voltage) || voltage <= 0) return;
+            if (!MaxVoltage.HasValue || voltage > MaxVoltage.Value) MaxVoltage = voltage;
+        }
+
+        /// <summary>仪器进入下降阶段或可信结束态时结束本次保压电压统计。</summary>
+        public void EndDwell()
+        {
+            if (dwellStartedSeconds.HasValue) dwellEnded = true;
+        }
     }
 
     public class ResultTVProcess : ObservableObject

@@ -269,15 +269,18 @@ namespace BusbarCompressionSystem
             {
                 vml.Main.DataModel.Settingmodel.AT9620_1.Start();
                 vml.Main.DataModel.Processmodel.TVTestTestModel1.TVMaxVoltage = 0;
+                vml.Main.DataModel.Processmodel.TVTestTestModel1.DCStableMaxVoltage = null;
                 vml.Main.DataModel.Processmodel.TVTestTestModel1.TVMaxCurrent = 0;
 
 
                 vml.Main.DataModel.Settingmodel.AT9620_2.Start();
                 vml.Main.DataModel.Processmodel.TVTestTestModel2.TVMaxVoltage = 0;
+                vml.Main.DataModel.Processmodel.TVTestTestModel2.DCStableMaxVoltage = null;
                 vml.Main.DataModel.Processmodel.TVTestTestModel2.TVMaxCurrent = 0;
 
                 vml.Main.DataModel.Settingmodel.AT9620_3.Start();
                 vml.Main.DataModel.Processmodel.TVTestTestModel3.TVMaxVoltage = 0;
+                vml.Main.DataModel.Processmodel.TVTestTestModel3.DCStableMaxVoltage = null;
                 vml.Main.DataModel.Processmodel.TVTestTestModel3.TVMaxCurrent = 0;
 
             })
@@ -939,7 +942,7 @@ namespace BusbarCompressionSystem
                     var persistedTvInfo = TvStatusTranslator.Translate(pi.TVInfo);
                     MES_ORACLE_DATABASE.MES_ORACLE_DATABASE.SaveBusBarData(
                 vml.Main.DataModel.Settingmodel.SETTING_DATA.StationCode, vml.Main.DataModel.Settingmodel.SETTING_DATA.MachineID, pi.Productinfo.PartNOID, pi.Productinfo.WOCODE, pi.Productinfo.SN,
-                        pi.TakePhoto1, pi.Res, pi.TVMaxVoltage, pi.TVMaxCurrent, pi.TVMeterID, persistedTvInfo, pi.TVResult,
+                        pi.TakePhoto1, pi.Res, pi.TVMaxVoltage, pi.DCStableMaxVoltage, pi.TVMaxCurrent, pi.TVMeterID, persistedTvInfo, pi.TVResult,
                         pi.Pressure_Max, pi.Pressure_Average, pi.Pressure_Min, pi.Pressure_Result, pi.AppearanceInspection, "OK");
                     break;
                 }
