@@ -229,7 +229,7 @@ namespace BusbarCompressionSystem.ViewModel
         /// 上传前按当前 SN 的最新非 IR 记录ID确认本轮已形成 ACW/DCW 结果，参数下发失败留下的新占位行会阻止历史电测行进入MES；
         /// 其它 SN 在耐压1、耐压2并行流程中产生的交错记录ID不参与当前产品判断，双Y仍按独立会话记录ID归档。
         /// CHECK1 按当前测试模式上传本轮应存在的 ACW/DCW/IR 过程行，用于补齐前段电测追溯；
-        /// CHECK2 从同一模式口径中上传一条最终/AOI 快照行，用于保留第二工站最终判定，避免同一轮合格产品在 MES 过程表中重复生成多条最终行。
+        /// CHECK2 从本轮最新非 IR 基础行读取 AOI 结果，上传独立 AOI 过程行及第二工站最终判定。
         /// </summary>
         /// <param name="stageTag">当前 CHECK 阶段标识，用于日志区分 CHECK1 与 CHECK2。</param>
         /// <param name="stationCode">MES 过程数据工站号；CHECK1 使用一工站，CHECK2 使用二工站。</param>
@@ -238,7 +238,7 @@ namespace BusbarCompressionSystem.ViewModel
         /// <param name="wocode">当前产品工单号，用于定位本地 SQLite 工单库并写入 MES。</param>
         /// <param name="sn">当前产品序列号，用于读取同一产品的 ACW/DCW/IR 过程数据。</param>
         /// <param name="resultstr">当前 CHECK 综合判定结果，作为 MES 过程数据的最终业务结果文本。</param>
-        /// <param name="uploadAllModes">true 表示按本轮测试模式上传全部期望电测过程；false 表示仅上传一条最终/AOI 快照。</param>
+        /// <param name="uploadAllModes">true 表示按本轮测试模式上传全部期望电测过程；false 表示上传一条 AOI 过程记录。</param>
         /// <returns>全部目标过程行写入 MES 成功时返回 true；任一目标行失败时返回 false，并写入现场日志。</returns>
         private bool SaveStandardElectricalProcessDataToMes(string stageTag, string stationCode, string machineId,
             string partnoid, string wocode, string sn, string resultstr, bool uploadAllModes)
@@ -287,26 +287,36 @@ namespace BusbarCompressionSystem.ViewModel
             List<sqlite.ElectricalTestProcessRow> expectedRows = SelectStandardRowsByExpectedModes(rows, expectedModes, stageTag, sn, wocode);
             bool allOk = expectedRows.Count == expectedModes.Count;
 
-            List<sqlite.ElectricalTestProcessRow> uploadRows;
-            if (uploadAllModes)
+            if (!uploadAllModes)
             {
-                uploadRows = expectedRows;
-            }
-            else
-            {
-                var finalRow = SelectStandardFinalSnapshotRow(expectedRows);
-                uploadRows = finalRow == null
-                    ? new List<sqlite.ElectricalTestProcessRow>()
-                    : new List<sqlite.ElectricalTestProcessRow> { finalRow };
+                sqlite.ElectricalTestProcessRow finalRow = SelectStandardFinalSnapshotRow(expectedRows);
+                if (finalRow == null)
+                {
+                    writeLog($"[{stageTag}] MES AOI过程数据上传失败，SN={sn}, WO={wocode}, 原因=本轮测试模式未找到最终AOI基础行，期望模式={string.Join(",", expectedModes.ToArray())}", true);
+                    return false;
+                }
+
+                bool aoiSaveOk = MES_ORACLE_DATABASE.MES_ORACLE_DATABASE.SaveAoiProcessData(
+                    stationCode,
+                    machineId,
+                    partnoid,
+                    wocode,
+                    sn,
+                    finalRow.HasTakePhoto2 ? (bool?)finalRow.TakePhoto2 : null,
+                    resultstr);
+
+                string aoiStatus = !finalRow.HasTakePhoto2 ? "待检测" : (finalRow.TakePhoto2 ? "OK" : "NG");
+                writeLog($"[{stageTag}] MES AOI过程数据上传{(aoiSaveOk ? "成功" : "失败")}，SN={sn}, WO={wocode}, AOI结果={aoiStatus}, 结果={resultstr}", !aoiSaveOk);
+                return allOk && aoiSaveOk;
             }
 
-            if (uploadRows.Count == 0)
+            if (expectedRows.Count == 0)
             {
                 writeLog($"[{stageTag}] MES过程数据上传失败，SN={sn}, WO={wocode}, 原因=本轮测试模式未找到可上传电测行，期望模式={string.Join(",", expectedModes.ToArray())}", true);
                 return false;
             }
 
-            foreach (var row in uploadRows)
+            foreach (var row in expectedRows)
             {
                 var persistedTvInfo = GetLocalizedTvStatus(row.TVInfo);
                 bool saveOk = MES_ORACLE_DATABASE.MES_ORACLE_DATABASE.SaveBusBarData(
@@ -319,6 +329,41 @@ namespace BusbarCompressionSystem.ViewModel
             }
 
             return allOk;
+        }
+
+        /// <summary>
+        /// 保存 AOI 点检过程数据到 MES。
+        /// AOI 点检沿用现有点检判定和综合结果，只把归档字段组织为独立 AOI 记录，
+        /// 使耐压点检、IR 点检和 AOI 点检在 Navicat 导出中保持可区分的业务语义。
+        /// </summary>
+        /// <param name="stageTag">CHECK1 或 CHECK2 阶段标识，用于现场日志定位。</param>
+        /// <param name="stationCode">本次点检上传使用的 MES 工站代码。</param>
+        /// <param name="machineId">执行点检的设备编号。</param>
+        /// <param name="record">内存中的点检产品记录，用于提供产品身份信息。</param>
+        /// <param name="aoiResult">AOI 实测结果；true 表示合格，false 表示不合格，null 表示 AOI 尚未检测。</param>
+        /// <param name="resultText">现有点检综合结果文案，继续写入 MES RESULT 字段。</param>
+        /// <returns>MES 插入成功时返回 true；记录缺失或上传失败时返回 false。</returns>
+        private bool SaveAoiInspectionProcessDataToMes(string stageTag, string stationCode, string machineId,
+            ProductInfoRecord record, bool? aoiResult, string resultText)
+        {
+            if (record == null || record.Productinfo == null)
+            {
+                writeLog($"[{stageTag}] MES AOI点检过程数据上传失败，原因=点检产品记录为空", true);
+                return false;
+            }
+
+            bool saveOk = MES_ORACLE_DATABASE.MES_ORACLE_DATABASE.SaveAoiProcessData(
+                stationCode,
+                machineId,
+                record.Productinfo.PartNOID,
+                record.Productinfo.WOCODE,
+                record.Productinfo.SN,
+                aoiResult,
+                resultText);
+
+            string aoiStatus = !aoiResult.HasValue ? "待检测" : (aoiResult.Value ? "OK" : "NG");
+            writeLog($"[{stageTag}] MES AOI点检过程数据上传{(saveOk ? "成功" : "失败")}，SN={record.Productinfo.SN}, AOI结果={aoiStatus}, 结果={resultText}", !saveOk);
+            return saveOk;
         }
 
         /// <summary>
@@ -1005,11 +1050,25 @@ namespace BusbarCompressionSystem.ViewModel
                         // 但不会触发报工，仅用于过程追溯和点检记录留档。
                         if (pi != null)
                         {
-                            var persistedTvInfo = GetLocalizedTvStatus(pi.TVInfo);
-                            MES_ORACLE_DATABASE.MES_ORACLE_DATABASE.SaveBusBarData(
-                               DataModel.Settingmodel.SETTING_DATA.StationCode, DataModel.Settingmodel.SETTING_DATA.MachineID, pi.Productinfo.PartNOID, pi.Productinfo.WOCODE, pi.Productinfo.SN,
-                                pi.TakePhoto1, pi.Res, pi.TVMaxVoltage, pi.DCStableMaxVoltage, pi.TVMaxCurrent, pi.TVMeterID, persistedTvInfo, pi.TVResult,
-                                pi.Pressure_Max, pi.Pressure_Average, pi.Pressure_Min, pi.Pressure_Result, pi.AppearanceInspection, resultstr);
+                            if (isAoiInspectionSN)
+                            {
+                                // CHECK1 只完成点检入口放行，AOI 实测结果由后续 CHECK2 形成。
+                                SaveAoiInspectionProcessDataToMes(
+                                    "CHECK1",
+                                    DataModel.Settingmodel.SETTING_DATA.StationCode,
+                                    DataModel.Settingmodel.SETTING_DATA.MachineID,
+                                    pi,
+                                    null,
+                                    resultstr);
+                            }
+                            else
+                            {
+                                var persistedTvInfo = GetLocalizedTvStatus(pi.TVInfo);
+                                MES_ORACLE_DATABASE.MES_ORACLE_DATABASE.SaveBusBarData(
+                                   DataModel.Settingmodel.SETTING_DATA.StationCode, DataModel.Settingmodel.SETTING_DATA.MachineID, pi.Productinfo.PartNOID, pi.Productinfo.WOCODE, pi.Productinfo.SN,
+                                    pi.TakePhoto1, pi.Res, pi.TVMaxVoltage, pi.DCStableMaxVoltage, pi.TVMaxCurrent, pi.TVMeterID, persistedTvInfo, pi.TVResult,
+                                    pi.Pressure_Max, pi.Pressure_Average, pi.Pressure_Min, pi.Pressure_Result, pi.AppearanceInspection, resultstr);
+                            }
                         }
                         #endregion
                         // 点检SN码不进行报工，跳过 report 调用
@@ -1212,6 +1271,10 @@ namespace BusbarCompressionSystem.ViewModel
                             }
                         }
 
+                    bool isAoiNGInspection = isAoiInspectionSN
+                        && IsConfiguredInspectionSn(
+                            currentSN, DataModel.Settingmodel.SETTING_DATA.InspectionAOINGSN);
+
                         if (pi != null)
                         {
                             // 区分 AOI 点检和耐压点检的判断逻辑
@@ -1219,9 +1282,6 @@ namespace BusbarCompressionSystem.ViewModel
                             {
                                 // AOI 点检 SN：只判断 AOI 结果，跳过拍照、耐压、阻值检查
                                 // AOI NG点检：全部判定工具须为 NG 或 NG2，才向 PLC 写通过信号
-                                bool isAoiNGInspection = IsConfiguredInspectionSn(
-                                    currentSN, DataModel.Settingmodel.SETTING_DATA.InspectionAOINGSN);
-
                                 if (isAoiNGInspection)
                                 {
                                     bool allToolsNG = CheckAllAOIToolsNG();
@@ -1298,11 +1358,25 @@ namespace BusbarCompressionSystem.ViewModel
                         // 便于区分「正式生产」与「点检」记录，且不触发报工。
                         if (pi != null)
                         {
-                            var persistedTvInfo = GetLocalizedTvStatus(pi.TVInfo);
-                            MES_ORACLE_DATABASE.MES_ORACLE_DATABASE.SaveBusBarData(
-                            DataModel.Settingmodel.SETTING_DATA.StationCode2, DataModel.Settingmodel.SETTING_DATA.MachineID, pi.Productinfo.PartNOID, pi.Productinfo.WOCODE, pi.Productinfo.SN,
-                            pi.TakePhoto1, pi.Res, pi.TVMaxVoltage, pi.DCStableMaxVoltage, pi.TVMaxCurrent, pi.TVMeterID, persistedTvInfo, pi.TVResult,
-                            pi.Pressure_Max, pi.Pressure_Average, pi.Pressure_Min, pi.Pressure_Result, pi.AppearanceInspection, resultstr);
+                            if (isAoiInspectionSN)
+                            {
+                                bool aoiResult = isAoiNGInspection ? AreAllAoiJudgingToolsCompleteAndOk() : pi.AppearanceInspection;
+                                SaveAoiInspectionProcessDataToMes(
+                                    "CHECK2",
+                                    DataModel.Settingmodel.SETTING_DATA.StationCode2,
+                                    DataModel.Settingmodel.SETTING_DATA.MachineID,
+                                    pi,
+                                    aoiResult,
+                                    resultstr);
+                            }
+                            else
+                            {
+                                var persistedTvInfo = GetLocalizedTvStatus(pi.TVInfo);
+                                MES_ORACLE_DATABASE.MES_ORACLE_DATABASE.SaveBusBarData(
+                                DataModel.Settingmodel.SETTING_DATA.StationCode2, DataModel.Settingmodel.SETTING_DATA.MachineID, pi.Productinfo.PartNOID, pi.Productinfo.WOCODE, pi.Productinfo.SN,
+                                pi.TakePhoto1, pi.Res, pi.TVMaxVoltage, pi.DCStableMaxVoltage, pi.TVMaxCurrent, pi.TVMeterID, persistedTvInfo, pi.TVResult,
+                                pi.Pressure_Max, pi.Pressure_Average, pi.Pressure_Min, pi.Pressure_Result, pi.AppearanceInspection, resultstr);
+                            }
                         }
                         #endregion
                         // 点检SN码不进行报工，跳过 report2 调用

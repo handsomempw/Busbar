@@ -1322,6 +1322,92 @@ namespace MES_ORACLE_DATABASE
             }
         }
 
+        /// <summary>
+        /// 保存 AOI 外观检测过程记录到 MES。
+        /// AOI 记录只承载外观结果和产品身份信息；电阻、耐压、压力及电测仪表字段写入 NULL，
+        /// 使 Navicat 整表导出时不会把 AOI 记录误读为 ACW 或 DCW 电测记录。
+        /// 本入口只影响 MES 归档行，不改变本地 SQLite 中用于 CHECK2 判定的 ACW/DCW 数据。
+        /// </summary>
+        /// <param name="STATIONCODE">CHECK2 或 AOI 点检使用的 MES 工站代码。</param>
+        /// <param name="EQUIPMENTID">执行 AOI 检测的设备编号。</param>
+        /// <param name="PARTNOID">产品规格编码。</param>
+        /// <param name="WOCODE">产品工单号。</param>
+        /// <param name="SN">本次 AOI 过程数据关联的产品序列号。</param>
+        /// <param name="AOIRESULT">AOI 外观判定；true 表示合格，false 表示不合格，null 表示当前阶段尚未形成 AOI 结果。</param>
+        /// <param name="RESULT">产品本轮流程综合结果；沿用现有 MES RESULT 字段业务定义。</param>
+        /// <returns>MES 插入成功时返回 true；数据库连接、字段约束或 SQL 执行失败时返回 false。</returns>
+        public static bool SaveAoiProcessData(string STATIONCODE, string EQUIPMENTID, string PARTNOID, string WOCODE, string SN,
+            bool? AOIRESULT, string RESULT)
+        {
+            try
+            {
+                string sql = BuildAoiProcessInsertSql(STATIONCODE, EQUIPMENTID, PARTNOID, WOCODE, SN, AOIRESULT, RESULT);
+
+                bool saveOk = excutesql_mes(sql);
+                if (saveOk)
+                {
+                    WriteError($"AOI过程数据保存成功: SN={SN}, 工位={STATIONCODE}, AOI结果={FormatAoiResult(AOIRESULT)}, 综合结果={RESULT}", "SaveAoiProcessData");
+                }
+                else
+                {
+                    WriteError($"AOI过程数据保存失败: SN={SN}, 工位={STATIONCODE}, AOI结果={FormatAoiResult(AOIRESULT)}, 综合结果={RESULT}, SQL={sql}", "SaveAoiProcessData");
+                }
+
+                return saveOk;
+            }
+            catch (Exception ex)
+            {
+                WriteError($"AOI过程数据保存异常: SN={SN}, 工位={STATIONCODE}, AOI结果={FormatAoiResult(AOIRESULT)}, 综合结果={RESULT}, 异常={ex.Message}", "SaveAoiProcessData");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 生成 MES AOI 过程行的插入语句，统一生产和点检的 AOI 字段口径。
+        /// </summary>
+        /// <param name="stationCode">MES 工站代码。</param>
+        /// <param name="equipmentId">执行检测的设备编号。</param>
+        /// <param name="partNoId">产品规格编码。</param>
+        /// <param name="woCode">产品工单号。</param>
+        /// <param name="sn">产品序列号。</param>
+        /// <param name="aoiResult">AOI 判定，null 表示当前阶段尚未形成结果。</param>
+        /// <param name="result">本轮综合结果文案。</param>
+        /// <returns>供 MES Oracle 执行的 AOI 过程行插入语句。</returns>
+        private static string BuildAoiProcessInsertSql(string stationCode, string equipmentId, string partNoId, string woCode,
+            string sn, bool? aoiResult, string result)
+        {
+            string tvInfo = "[AOI] " + FormatAoiResult(aoiResult);
+            string takePhoto2 = aoiResult.HasValue ? (aoiResult.Value ? "1" : "0") : "NULL";
+            return $"INSERT INTO SCADA_MES.\"BusbarCompressionData\" (STATIONCODE, EQUIPMENTID, PARTNOID, WOCODE, SN, TAKEPHOTO1, RES, TVMAXVOLTAGE, DCW_STABLE_MAX_VOLTAGE, TVMAXCURRENT, TVMETERID, TVINFO, TVRESULT, PRESSURE_MAX, PRESSURE_AVERAGE, PRESSURE_MIN, PRESSURE_RESULT, TAKEPHOTO2, RESULT) VALUES " +
+                $"('{EscapeMesSqlLiteral(stationCode)}', '{EscapeMesSqlLiteral(equipmentId)}', '{EscapeMesSqlLiteral(partNoId)}', '{EscapeMesSqlLiteral(woCode)}', '{EscapeMesSqlLiteral(sn)}', " +
+                $"NULL, NULL, NULL, NULL, NULL, NULL, '{tvInfo}', NULL, NULL, NULL, NULL, NULL, {takePhoto2}, '{EscapeMesSqlLiteral(result)}')";
+        }
+
+        /// <summary>
+        /// 格式化 AOI 归档结果，用于 MES 诊断日志和现场故障定位。
+        /// </summary>
+        /// <param name="aoiResult">AOI 判定；空值表示当前阶段尚未形成外观结果。</param>
+        /// <returns>OK、NG 或 PENDING。</returns>
+        private static string FormatAoiResult(bool? aoiResult)
+        {
+            if (!aoiResult.HasValue)
+            {
+                return "PENDING";
+            }
+
+            return aoiResult.Value ? "OK" : "NG";
+        }
+
+        /// <summary>
+        /// 转义写入 MES 文本列的单引号，避免工单、料号、SN 或结果文案破坏插入语句。
+        /// </summary>
+        /// <param name="value">待写入 MES 的文本值。</param>
+        /// <returns>可安全放入 SQL 文本字面量的值。</returns>
+        private static string EscapeMesSqlLiteral(string value)
+        {
+            return (value ?? string.Empty).Replace("'", "''");
+        }
+
 
 
 

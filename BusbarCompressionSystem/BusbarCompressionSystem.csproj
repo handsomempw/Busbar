@@ -72,8 +72,8 @@
     <Reference Include="log4net">
       <HintPath>..\third_party\faratronic-auth\net462\log4net.dll</HintPath>
     </Reference>
-    <Reference Include="MESAutoLineClient, Version=1.0.129.20464, Culture=neutral, processorArchitecture=MSIL">
-      <HintPath>..\packages\MESAutoLineClient.1.0.129.20464\lib\net40\MESAutoLineClient.dll</HintPath>
+    <Reference Include="MESAutoLineClient, Version=1.0.171.24189, Culture=neutral, processorArchitecture=MSIL">
+      <HintPath>..\packages\MESAutoLineClient.1.0.171.24189\lib\net40\MESAutoLineClient.dll</HintPath>
     </Reference>
     <Reference Include="MvCameraControl.Net">
       <HintPath>dll\MvCameraControl.Net.dll</HintPath>
@@ -293,6 +293,7 @@
       <Generator>SettingsSingleFileGenerator</Generator>
       <LastGenOutput>Settings.Designer.cs</LastGenOutput>
     </None>
+    <None Include="SandcastleBuilder.shfbproj" />
   </ItemGroup>
   <ItemGroup>
     <None Include="App.config" />

@@ -49,6 +49,8 @@ namespace SQLITEDATABASE
             public UInt32 PressureMin { get; set; }
             public bool PressureResult { get; set; }
             public bool TakePhoto2 { get; set; }
+            /// <summary>标准产线 AOI 字段是否已经写入；用于 MES 区分待检测和已有外观判定。</summary>
+            public bool HasTakePhoto2 { get; set; }
         }
 
         /// <summary>
@@ -1127,7 +1129,8 @@ namespace SQLITEDATABASE
                         PressureAverage = ParseDbUInt32(row["PRESSURE_AVERAGE"]),
                         PressureMin = ParseDbUInt32(row["PRESSURE_MIN"]),
                         PressureResult = TryParseDbBool(row["PRESSURE_RESULT"]),
-                        TakePhoto2 = TryParseDbBool(row["TAKEPHOTO2"])
+                        TakePhoto2 = TryParseDbBool(row["TAKEPHOTO2"]),
+                        HasTakePhoto2 = row["TAKEPHOTO2"] != DBNull.Value && !string.IsNullOrWhiteSpace(Convert.ToString(row["TAKEPHOTO2"]))
                     };
                 }
 
@@ -1202,7 +1205,8 @@ namespace SQLITEDATABASE
                         PressureAverage = ParseDbUInt32(row["PRESSURE_AVERAGE"]),
                         PressureMin = ParseDbUInt32(row["PRESSURE_MIN"]),
                         PressureResult = TryParseDbBool(row["PRESSURE_RESULT"]),
-                        TakePhoto2 = TryParseDbBool(row["TAKEPHOTO2"])
+                        TakePhoto2 = TryParseDbBool(row["TAKEPHOTO2"]),
+                        HasTakePhoto2 = row["TAKEPHOTO2"] != DBNull.Value && !string.IsNullOrWhiteSpace(Convert.ToString(row["TAKEPHOTO2"]))
                     });
                 }
 
@@ -1287,7 +1291,8 @@ namespace SQLITEDATABASE
                         PressureAverage = ParseDbUInt32(row["PRESSURE_AVERAGE"]),
                         PressureMin = ParseDbUInt32(row["PRESSURE_MIN"]),
                         PressureResult = TryParseDbBool(row["PRESSURE_RESULT"]),
-                        TakePhoto2 = TryParseDbBool(row["TAKEPHOTO2"])
+                        TakePhoto2 = TryParseDbBool(row["TAKEPHOTO2"]),
+                        HasTakePhoto2 = row["TAKEPHOTO2"] != DBNull.Value && !string.IsNullOrWhiteSpace(Convert.ToString(row["TAKEPHOTO2"]))
                     };
                 }
 
