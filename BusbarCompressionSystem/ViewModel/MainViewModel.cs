@@ -2363,7 +2363,7 @@ namespace BusbarCompressionSystem.ViewModel
                     DataModel.Settingmodel.SETTING_DATA.WorkerID,
                     DateTime.Now,
                     DataModel.Settingmodel.SETTING_DATA.TVMeterID1,
-                    r.Recordstr
+                    global::AT9620.AT9620.FilterProcessRecordForUpload(r.Recordstr)
                     );
             }
 
@@ -2522,7 +2522,7 @@ namespace BusbarCompressionSystem.ViewModel
                     DataModel.Settingmodel.SETTING_DATA.WorkerID,
                     DateTime.Now,
                     DataModel.Settingmodel.SETTING_DATA.TVMeterID1,
-                    r.Recordstr
+                    global::AT9620.AT9620.FilterProcessRecordForUpload(r.Recordstr)
                     );
             }
 
@@ -2787,7 +2787,7 @@ namespace BusbarCompressionSystem.ViewModel
                     DataModel.Settingmodel.SETTING_DATA.WorkerID,
                     DateTime.Now,
                     DataModel.Settingmodel.SETTING_DATA.TVMeterID2,
-                    r.Recordstr
+                    global::AT9620.AT9620.FilterProcessRecordForUpload(r.Recordstr)
                     );
             }
 
@@ -2882,7 +2882,7 @@ namespace BusbarCompressionSystem.ViewModel
                     DataModel.Settingmodel.SETTING_DATA.WorkerID,
                     DateTime.Now,
                     DataModel.Settingmodel.SETTING_DATA.TVMeterID2,
-                    r.Recordstr
+                    global::AT9620.AT9620.FilterProcessRecordForUpload(r.Recordstr)
                     );
             }
 
@@ -3114,7 +3114,7 @@ namespace BusbarCompressionSystem.ViewModel
                     DataModel.Settingmodel.SETTING_DATA.WorkerID,
                     DateTime.Now,
                     DataModel.Settingmodel.SETTING_DATA.TVMeterID3,
-                    r.Recordstr
+                    global::AT9620.AT9620.FilterProcessRecordForUpload(r.Recordstr)
                     );
             }
 

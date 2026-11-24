@@ -1253,6 +1253,27 @@ namespace AT9620
             return !string.IsNullOrEmpty(status) && KnownTerminalStatuses.Contains(status);
         }
 
+        /// <summary>
+        /// 为 F7 耐压过程数据上传生成曲线串，排除仪器结束态汇总值，并保留过程阶段和未识别的原始记录。
+        /// 结束态沿用仪器状态码表；仪器原始串、本地日志、测试判定及最大值保持各自的追溯口径。
+        /// </summary>
+        /// <param name="record">本次 Fetch 应答原始串，记录之间以斜杠分隔。</param>
+        /// <returns>供 F7 上传的过程串，保留原始记录顺序及分隔格式。</returns>
+        public static string FilterProcessRecordForUpload(string record)
+        {
+            if (string.IsNullOrEmpty(record)) return record;
+
+            return string.Join("/", record.Split('/').Where(item =>
+            {
+                string[] fields = item.Split(',');
+                if (fields.Length != 6) return true;
+                string status = fields[2].Trim();
+                if (IsProcessStatus(status)) return true;
+                return !IsKnownTerminalStatus(status)
+                    && !string.Equals(status, "NG", StringComparison.OrdinalIgnoreCase);
+            }));
+        }
+
 
     }
 
