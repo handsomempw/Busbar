@@ -13,6 +13,7 @@
 using AT9620;
 using AT6835FL;
 using BusbarCompressionSystem.Model;
+using BusbarCompressionSystem.Utils;
 using BusbarCompressionSystem.ViewModel;
 using HalconDotNet;
 using Panuon.WPF.UI;
@@ -152,52 +153,64 @@ namespace BusbarCompressionSystem
                     return;
                 }
 
-                // ACW交流参数
-                var r1 = ps.Where(p => p.ParameterName == "测试电压");
-                var r2 = ps.Where(p => p.ParameterName == "测试模式");
-                var r3 = ps.Where(p => p.ParameterName == "上升时间");
-                var r4 = ps.Where(p => p.ParameterName == "测试时间");
-                var r5 = ps.Where(p => p.ParameterName == "下降时间");
-                var r6 = ps.Where(p => p.ParameterName == "测试电流");
-                var r7 = ps.Where(p => p.ParameterName == "充电电流下限");
-                var r8 = ps.Where(p => p.ParameterName == "测试频率");
-                var r9 = ps.Where(p => p.ParameterName == "极壳压力上限");
-                var r10 = ps.Where(p => p.ParameterName == "极壳压力下限");
-                var r11 = ps.Where(p => p.ParameterName == "极壳压力");
-                
-                // DCW直流参数
-                var dcw1 = ps.Where(p => p.ParameterName == "直流测试电压");
-                var dcw2 = ps.Where(p => p.ParameterName == "直流上升时间");
-                var dcw3 = ps.Where(p => p.ParameterName == "直流测试时间");
-                var dcw4 = ps.Where(p => p.ParameterName == "直流下降时间");
-                var dcw5 = ps.Where(p => p.ParameterName == "直流测试电流");
-                var dcw6 = ps.Where(p => p.ParameterName == "直流充电电流下限");
-                var dcw7 = ps.Where(p => p.ParameterName == "直流极壳压力");
-                var dcw8 = ps.Where(p => p.ParameterName == "直流极壳压力上限");
-                var dcw9 = ps.Where(p => p.ParameterName == "直流极壳压力下限");
+                var mappingTrace = new List<string>();
+                var mappedNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                Func<string, List<MESAutoLineClient.Model.EquipmentSettingParameter>> resolveParameter = key =>
+                {
+                    List<MESAutoLineClient.Model.EquipmentSettingParameter> matches = ElectricalParameterMapper.FindMatches(
+                        ps,
+                        key,
+                        parameter => parameter.ParameterName,
+                        message => vml.Main.writeLog(message, true));
+                    if (matches.Count > 0)
+                    {
+                        string name = (matches[0].ParameterName ?? string.Empty).Trim();
+                        string otherKey;
+                        if (mappedNames.TryGetValue(name, out otherKey))
+                        {
+                            vml.Main.writeLog($"[参数字段映射] MES 字段“{name}”同时用于 {otherKey} 和 {key}，请确认工艺配置", true);
+                        }
+                        else
+                        {
+                            mappedNames[name] = key;
+                        }
+                        mappingTrace.Add($"{key}={name}({matches[0].TargetValue})");
+                    }
+                    return matches;
+                };
 
-                // IR绝缘电阻参数（MES字段可能随版本变化：用“精确名 + 包含匹配”双保险）
-                var irVolt = ps.Where(p => p.ParameterName == "IR测试电压" ||
-                                           (p.ParameterName?.Contains("IR") == true &&
-                                            p.ParameterName.Contains("测试电压") &&
-                                            !p.ParameterName.Contains("下限") &&
-                                            !p.ParameterName.Contains("上限")));
-                var irTime = ps.Where(p => p.ParameterName == "IR测试时间" || (p.ParameterName?.Contains("IR") == true && p.ParameterName.Contains("测试时间")));
-                var irResLow = ps.Where(p => p.ParameterName == "IR下限" ||
-                                             p.ParameterName == "IR电阻下限" ||
-                                             (p.ParameterName?.Contains("IR") == true &&
-                                              p.ParameterName.Contains("电阻") &&
-                                              p.ParameterName.Contains("下限") &&
-                                              !p.ParameterName.Contains("电压")));
-                var irResHigh = ps.Where(p => p.ParameterName == "IR上限" ||
-                                              p.ParameterName == "IR电阻上限" ||
-                                              (p.ParameterName?.Contains("IR") == true &&
-                                               p.ParameterName.Contains("电阻") &&
-                                               p.ParameterName.Contains("上限") &&
-                                               !p.ParameterName.Contains("电压")));
-                var irVoltLow = ps.Where(p => p.ParameterName == "IR测试电压下限" || (p.ParameterName?.Contains("IR") == true && p.ParameterName.Contains("电压下限")));
-                var irVoltHigh = ps.Where(p => p.ParameterName == "IR测试电压上限" || (p.ParameterName?.Contains("IR") == true && p.ParameterName.Contains("电压上限")));
-                var retestCountParams = ps.Where(p => p.ParameterName == "测试次数");
+                var r1 = resolveParameter("ACW.Voltage");
+                var r2 = resolveParameter("TestMode");
+                var r3 = resolveParameter("ACW.RiseTime");
+                var r4 = resolveParameter("ACW.TestTime");
+                var r5 = resolveParameter("ACW.FallTime");
+                var r6 = resolveParameter("ACW.CurrentHigh");
+                var r7 = resolveParameter("ACW.CurrentLow");
+                var r8 = resolveParameter("ACW.Frequency");
+                var r9 = resolveParameter("ACW.PressureMax");
+                var r10 = resolveParameter("ACW.PressureMin");
+                var r11 = resolveParameter("ACW.Pressure");
+                var dcw1 = resolveParameter("DCW.Voltage");
+                var dcw2 = resolveParameter("DCW.RiseTime");
+                var dcw3 = resolveParameter("DCW.TestTime");
+                var dcw4 = resolveParameter("DCW.FallTime");
+                var dcw5 = resolveParameter("DCW.CurrentHigh");
+                var dcw6 = resolveParameter("DCW.CurrentLow");
+                var dcw7 = resolveParameter("DCW.Pressure");
+                var dcw8 = resolveParameter("DCW.PressureMax");
+                var dcw9 = resolveParameter("DCW.PressureMin");
+                var irVolt = resolveParameter("IR.Voltage");
+                var irTime = resolveParameter("IR.TestTime");
+                var irResLow = resolveParameter("IR.ResistanceLow");
+                var irResHigh = resolveParameter("IR.ResistanceHigh");
+                var irVoltLow = resolveParameter("IR.VoltageLow");
+                var irVoltHigh = resolveParameter("IR.VoltageHigh");
+                var retestCountParams = resolveParameter("RetestCount");
+
+                if (mappingTrace.Count > 0)
+                {
+                    vml.Main.writeLog($"[参数字段映射] {string.Join("; ", mappingTrace)}");
+                }
 
                 // 首先检查测试模式参数是否存在
                 if (r2.Count() == 0)
@@ -903,7 +916,7 @@ namespace BusbarCompressionSystem
         /// 有有效正整数时按工艺值生效；缺参或无法解析时写告警日志并回退默认 5 次。
         /// 该上限只约束普通产品 AOI/电测入口累计，点检标准件流程不读取本结果。
         /// </summary>
-        /// <param name="retestCountParams">按 ParameterName=测试次数筛选后的 MES 参数集合。</param>
+        /// <param name="retestCountParams">按测试次数业务键和现场字段映射筛选后的 MES 参数集合。</param>
         /// <param name="batchNo">当前下发批号，用于操作员日志追溯。</param>
         private void ApplyRetestEntryLimitFromMes(IEnumerable<MESAutoLineClient.Model.EquipmentSettingParameter> retestCountParams, string batchNo)
         {

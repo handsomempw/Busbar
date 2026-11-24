@@ -175,6 +175,7 @@ namespace BusbarCompressionSystem.ViewModel
                 
                 // 加载独立的耐压状态映射配置文件
                 LoadTvStatusMappings();
+                LoadElectricalParameterMappings();
                 LoadHipotCommParameters();
             }
             catch (Exception ex)
@@ -185,6 +186,7 @@ namespace BusbarCompressionSystem.ViewModel
                 
                 // 加载独立的耐压状态映射配置文件
                 LoadTvStatusMappings();
+                LoadElectricalParameterMappings();
                 LoadHipotCommParameters();
             }
 
@@ -363,6 +365,50 @@ namespace BusbarCompressionSystem.ViewModel
             IReadOnlyCollection<string> codes = TvStatusTranslator.GetTrustedTerminalCodes();
             global::AT9620.AT9620.ConfigureKnownTerminalStatuses(codes);
             writeLog($"已同步耐压可信结束态码表，共 {codes.Count} 项");
+        }
+
+        /// <summary>
+        /// 加载 MES 电测工艺参数名称映射。XML 候选用于适配现场工艺字段改名，未配置的字段继续按当前 MES 名称读取。
+        /// 文件损坏且无可用备份时保留现场文件，并让运行态使用内置名称继续完成参数校验。
+        /// </summary>
+        private void LoadElectricalParameterMappings()
+        {
+            string xmlPath = GetConfigPath("电测工艺参数字段映射.xml");
+            try
+            {
+                ConfigLoadResult<ElectricalParameterMappingConfiguration> result = ConfigXmlSaveHelper.TryLoad(
+                    xmlPath,
+                    ElectricalParameterMappingConfiguration.CreateDefault,
+                    message => writeLog(message));
+
+                ElectricalParameterMappingConfiguration configuration = result.Data ?? ElectricalParameterMappingConfiguration.CreateDefault();
+                ElectricalParameterMapper.Reload(configuration, message => writeLog(message, true));
+
+                if (result.RestoredFromBackup)
+                {
+                    writeLog($"电测工艺参数字段映射已从备份恢复：{Path.GetFileName(result.RestoredFrom)}");
+                }
+                else if (result.LoadFailed)
+                {
+                    writeLog("电测工艺参数字段映射加载失败，本轮按内置 MES 字段名运行；现场 XML 已保留供维护排查", true);
+                }
+                else if (!File.Exists(xmlPath))
+                {
+                    if (SaveXmlSafely(xmlPath, configuration))
+                    {
+                        writeLog($"已生成默认电测工艺参数字段映射：{xmlPath}");
+                    }
+                }
+                else
+                {
+                    writeLog($"已加载电测工艺参数字段映射：{xmlPath}");
+                }
+            }
+            catch (Exception ex)
+            {
+                ElectricalParameterMapper.Reload(ElectricalParameterMappingConfiguration.CreateDefault(), message => writeLog(message, true));
+                writeLog($"电测工艺参数字段映射处理异常，本轮按内置 MES 字段名运行：{ex.Message}", true);
+            }
         }
 
         /// <summary>

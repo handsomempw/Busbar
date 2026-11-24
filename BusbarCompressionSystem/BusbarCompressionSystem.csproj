@@ -177,6 +177,7 @@
     <Compile Include="Utils\DynamicPasswordAuthService.cs" />
     <Compile Include="Utils\DynamicPasswordAuditLogger.cs" />
     <Compile Include="Utils\DualYDeploymentBootstrap.cs" />
+    <Compile Include="Utils\ElectricalParameterMapper.cs" />
     <Compile Include="Utils\ShutdownWatchdog.cs" />
     <Compile Include="Utils\TvStatusTranslator.cs" />
     <Compile Include="SettingForm.xaml.cs">
