@@ -2221,7 +2221,8 @@ namespace BusbarCompressionSystem.ViewModel
 
         /// <summary>
         /// 创建 AOI 工程目录并切换当前编辑上下文。
-        /// 同名工程覆盖前同步原工程快照；当前进程中的模板句柄在清空工具列表前释放，工程目录与 HALCON 内存资源分别按确认流程收尾。
+        /// 同名工程覆盖前同步原工程快照；当前进程中的模板句柄在清空工具列表前释放。
+        /// 新目录成为当前工程后，空工程按完整配方处理，解除启动时旧工程加载失败留下的保存保护。
         /// </summary>
         public void NEW_PRJCMD_process()
         {
@@ -2264,6 +2265,10 @@ namespace BusbarCompressionSystem.ViewModel
                             DataModel.FaraVisionDataModel.Settingmodel.Name = prjname;
                             ReleaseLoadedToolResources();
                             DataModel.FaraVisionDataModel.Processmodel.Tools.Clear();
+                            DataModel.FaraVisionDataModel.Processmodel.tool = new ToolModel();
+                            DataModel.FaraVisionDataModel.Processmodel.selectedindex = -1;
+                            _aoiProjectLoadFailed = false;
+                            _aoiShapeModelNotReady = false;
                             //ClearToolStatus();
                             #endregion
 
