@@ -85,18 +85,18 @@ namespace BusbarCompressionSystem.Model.FaraVision
 
         /// <summary>
         /// 窗体加载时初始化尺寸测量UI与ROI显示，避免工具切换后的状态残留
-        /// 
+        ///
         /// 业务场景：
         /// - 用户从主界面打开工具配置窗口，或在多个工具间切换时触发
         /// - 需要根据当前工具的配置状态，同步UI控件的显示状态
-        /// 
+        ///
         /// 核心逻辑（职责分离设计）：
         /// 1. 同步ROI类型设置（根据测量类型自动设置Line/Circle）
         /// 2. 更新参数面板的显隐状态（线段参数/圆形参数）
         /// 3. 刷新WPF Canvas上的ROI叠加层（矩形/线段/圆形框）
         /// 4. 清理临时绘制状态（避免上次绘制的残留）
         /// 5. 清空HALCON窗口（避免工具切换时的旧图像叠加）
-        /// 
+        ///
         /// 与其他模块关联：
         /// - ApplyMeasureTypeToROIType：同步测量类型与ROI类型
         /// - UpdateROIParamsUIVisibility：控制参数面板显隐
@@ -118,6 +118,7 @@ namespace BusbarCompressionSystem.Model.FaraVision
                     // 按当前测量类型同步 ROI 类型（Line/Circle），无需用户再次切换下拉框
                     ApplyMeasureTypeToROIType();
                     t.NormalizeDimensionLineMetrologyParametersForProjectLoad(out _);
+                    t.NormalizeDimensionCircleMetrologyParametersForProjectLoad(out _);
 
                     if (t.TestMode == TestModes.直线检测)
                     {
@@ -169,6 +170,13 @@ namespace BusbarCompressionSystem.Model.FaraVision
         /// <summary>
         /// 将工具配置窗体切换为只读查看态：仅约束右侧工具参数面板内的可写控件，保留各检测模式的模板/照片测试入口。
         /// 图像预览区与 WindowX 标题栏（关闭、最小化、最大化）不在处理范围内。
+        ///
+        /// 调用时机与局限（重要）：
+        /// - 窗口加载完成时调用一次，覆盖当时已渲染的可视化内容。
+        /// - 参数页签内容来自 ContentTemplate，只有页签被选中时模板才展开、Slider/ComboBox 才实例化，
+        ///   因此未激活页签与后续切换出的页签不在本次遍历范围内；
+        ///   这些延迟创建的控件由 <see cref="DimensionMetrologyTabs_SelectionChanged"/> 在页签切换后补禁用。
+        /// - 新增参数页签的 TabControl 必须挂接该 SelectionChanged，否则只读会话下会出现可拖动参数。
         /// </summary>
         private void ApplyReadOnlyState()
         {
@@ -196,50 +204,64 @@ namespace BusbarCompressionSystem.Model.FaraVision
             for (int i = 0; i < childCount; i++)
             {
                 var child = VisualTreeHelper.GetChild(element, i);
-
-                if (child is Button button)
-                {
-                    if (IsWindowChromeControl(button))
-                    {
-                        continue;
-                    }
-
-                    if (IsVisualDescendantOf(button, ToolParameterPanel) &&
-                        !ReadOnlyAllowedTestButtonNames.Contains(button.Name))
-                    {
-                        button.IsEnabled = false;
-                    }
-                }
-                else if (child is TextBox textBox)
-                {
-                    if (IsVisualDescendantOf(textBox, ToolParameterPanel))
-                    {
-                        textBox.IsReadOnly = true;
-                    }
-                }
-                else if (child is ComboBox comboBox)
-                {
-                    if (IsVisualDescendantOf(comboBox, ToolParameterPanel))
-                    {
-                        comboBox.IsEnabled = false;
-                    }
-                }
-                else if (child is CheckBox checkBox)
-                {
-                    if (IsVisualDescendantOf(checkBox, ToolParameterPanel))
-                    {
-                        checkBox.IsEnabled = false;
-                    }
-                }
-                else if (child is Slider slider)
-                {
-                    if (IsVisualDescendantOf(slider, ToolParameterPanel))
-                    {
-                        slider.IsEnabled = false;
-                    }
-                }
-
+                ApplyReadOnlyToControl(child);
                 ApplyReadOnlyToElement(child);
+            }
+        }
+
+        /// <summary>
+        /// 按控件类型禁用单个可写控件。
+        /// 从视觉树遍历中抽出，便于对单个已渲染控件重复调用（如页签切换后新增的可视内容）。
+        /// 新增可写控件类型时只需在此处补充一处分支。
+        /// </summary>
+        /// <param name="child">待处理的控件节点；不在工具参数面板内或为标题栏控件时跳过。</param>
+        private void ApplyReadOnlyToControl(DependencyObject child)
+        {
+            if (child == null || ToolParameterPanel == null)
+            {
+                return;
+            }
+
+            if (child is Button button)
+            {
+                if (IsWindowChromeControl(button))
+                {
+                    return;
+                }
+
+                if (IsVisualDescendantOf(button, ToolParameterPanel) &&
+                    !ReadOnlyAllowedTestButtonNames.Contains(button.Name))
+                {
+                    button.IsEnabled = false;
+                }
+            }
+            else if (child is TextBox textBox)
+            {
+                if (IsVisualDescendantOf(textBox, ToolParameterPanel))
+                {
+                    textBox.IsReadOnly = true;
+                }
+            }
+            else if (child is ComboBox comboBox)
+            {
+                if (IsVisualDescendantOf(comboBox, ToolParameterPanel))
+                {
+                    comboBox.IsEnabled = false;
+                }
+            }
+            else if (child is CheckBox checkBox)
+            {
+                if (IsVisualDescendantOf(checkBox, ToolParameterPanel))
+                {
+                    checkBox.IsEnabled = false;
+                }
+            }
+            else if (child is Slider slider)
+            {
+                if (IsVisualDescendantOf(slider, ToolParameterPanel))
+                {
+                    slider.IsEnabled = false;
+                }
             }
         }
 
@@ -1260,6 +1282,7 @@ namespace BusbarCompressionSystem.Model.FaraVision
             // 根据测量类型自动设置ROI类型
             ApplyMeasureTypeToROIType();
             t.NormalizeDimensionLineMetrologyParametersForProjectLoad(out _);
+            t.NormalizeDimensionCircleMetrologyParametersForProjectLoad(out _);
 
             // 更新UI显示：根据ROI类型切换参数显示
             UpdateROIParamsUIVisibility();
@@ -1291,6 +1314,36 @@ namespace BusbarCompressionSystem.Model.FaraVision
         }
 
         /// <summary>
+        /// 保证 TabControl 的当前选中页处于可见状态，必要时回退到第一个可见页。
+        ///
+        /// 背景：WPF 的 TabControl 在选中项被设为 Collapsed 时不会自动迁移选中项，
+        /// 表现为内容区空白但页签头仍在，操作者会误认为参数丢失。
+        /// 本方法在按测量类型收敛页签可见性之后调用，把选中项纠正到一个可见页。
+        /// </summary>
+        /// <param name="tabs">待校正的参数页签控件；为空或无可见页时保持原状。</param>
+        private static void EnsureSelectedTabVisible(TabControl tabs)
+        {
+            if (tabs == null)
+            {
+                return;
+            }
+
+            if (tabs.SelectedItem is TabItem selected && selected.Visibility == Visibility.Visible)
+            {
+                return;
+            }
+
+            foreach (object item in tabs.Items)
+            {
+                if (item is TabItem tab && tab.Visibility == Visibility.Visible)
+                {
+                    tabs.SelectedItem = tab;
+                    return;
+                }
+            }
+        }
+
+        /// <summary>
         /// 根据ROI类型更新参数UI面板的显示/隐藏
         /// 
         /// 业务场景：
@@ -1315,15 +1368,58 @@ namespace BusbarCompressionSystem.Model.FaraVision
         {
             if (t == null) return;
 
-            bool useSeparateLineParameters = t.MeasureType == DimensionMeasureType.直线到直线;
+            bool lineToLine = t.MeasureType == DimensionMeasureType.直线到直线;
+            bool lineToCircle = t.MeasureType == DimensionMeasureType.直线到圆心;
+            bool circleToCircle = t.MeasureType == DimensionMeasureType.圆心到圆心;
+            bool useSeparateLineParameters = lineToLine || lineToCircle;
+            bool useCircleParameters = lineToCircle || circleToCircle;
+            bool useSharedParameters = !useSeparateLineParameters && !useCircleParameters;
+
             if (DimensionLineMetrologyTabs != null)
             {
                 DimensionLineMetrologyTabs.Visibility = useSeparateLineParameters ? Visibility.Visible : Visibility.Collapsed;
             }
+            if (DimensionCircleMetrologyTabs != null)
+            {
+                DimensionCircleMetrologyTabs.Visibility = useCircleParameters ? Visibility.Visible : Visibility.Collapsed;
+            }
             if (SharedDimensionMetrologyPanel != null)
             {
-                SharedDimensionMetrologyPanel.Visibility = useSeparateLineParameters ? Visibility.Collapsed : Visibility.Visible;
+                SharedDimensionMetrologyPanel.Visibility = useSharedParameters ? Visibility.Visible : Visibility.Collapsed;
             }
+
+            // 每类测量只暴露实际参与计算的参数页：
+            // 直线到圆心只有一条直线、一个圆；直线2与圆2参数保留在后台供兼容，界面不展示。
+            if (DimensionLine1Tab != null)
+            {
+                DimensionLine1Tab.Header = lineToCircle ? "直线" : "直线1";
+            }
+            if (DimensionLine2Tab != null)
+            {
+                DimensionLine2Tab.Visibility = lineToLine ? Visibility.Visible : Visibility.Collapsed;
+            }
+            if (CopyLine1ToLine2Button != null)
+            {
+                CopyLine1ToLine2Button.Visibility = lineToLine ? Visibility.Visible : Visibility.Collapsed;
+            }
+            if (DimensionCircle1Tab != null)
+            {
+                DimensionCircle1Tab.Header = lineToCircle ? "圆" : "圆1";
+            }
+            if (DimensionCircle2Tab != null)
+            {
+                DimensionCircle2Tab.Visibility = circleToCircle ? Visibility.Visible : Visibility.Collapsed;
+            }
+            if (CopyCircle1ToCircle2Button != null)
+            {
+                CopyCircle1ToCircle2Button.Visibility = circleToCircle ? Visibility.Visible : Visibility.Collapsed;
+            }
+
+            // 隐藏当前选中的页签时，TabControl 不会自动把选中项迁移到可见页签，
+            // 结果是内容区整块空白（页签头在、内容不显示）。这里在收敛后主动回退到第一个可见页，
+            // 保证从「圆心到圆心」停在圆2 再切到「直线到圆心」等场景下参数区始终有内容。
+            EnsureSelectedTabVisible(DimensionLineMetrologyTabs);
+            EnsureSelectedTabVisible(DimensionCircleMetrologyTabs);
             
             // 测量对象1的UI切换
             if (t.MeasureObject1ROI.Type == ROIType.Circle)
@@ -1373,14 +1469,12 @@ namespace BusbarCompressionSystem.Model.FaraVision
                     return;
                 }
 
-                // 对于直线到直线测量，需要验证测量对象2的ROI
-                if (t.MeasureType == DimensionMeasureType.直线到直线)
+                // 所有尺寸测量类型都需要两个测量对象；圆心类缺ROI2时应在入口给出明确提示，
+                // 而不是进入测量后得到笼统的“圆心检测失败”。
+                if (!IsROIValid(t.MeasureObject2ROI))
                 {
-                    if (!IsROIValid(t.MeasureObject2ROI))
-                    {
-                        NoticeBox.Show("直线到直线测量需要选择测量对象2区域", "提示", MessageBoxIcon.Warning, true, 5000);
-                        return;
-                    }
+                    NoticeBox.Show($"{t.MeasureType}测量需要选择测量对象2区域", "提示", MessageBoxIcon.Warning, true, 5000);
+                    return;
                 }
 
                 // 验证真实尺寸输入
@@ -1625,6 +1719,34 @@ namespace BusbarCompressionSystem.Model.FaraVision
                     return;
                 }
 
+                if (target == "circle1" || target == "circle2")
+                {
+                    int circleIndex = target == "circle1" ? 1 : 2;
+                    // 直线到圆心只有一个圆且位于测量对象2；圆心到圆心按序号对应两个对象。
+                    ROI targetRoi = t.MeasureType == DimensionMeasureType.直线到圆心
+                        ? t.MeasureObject2ROI
+                        : (circleIndex == 1 ? t.MeasureObject1ROI : t.MeasureObject2ROI);
+                    DimensionCircleMetrologyParameters targetParameters = t.GetDimensionCircleMetrologyParameters(circleIndex);
+
+                    if (targetRoi == null || !IsROIValid(targetRoi))
+                    {
+                        NoticeBox.Show($"请先选择圆区域（测量对象{(t.MeasureType == DimensionMeasureType.直线到圆心 ? 2 : circleIndex)}）",
+                            "提示", MessageBoxIcon.Warning, true, 6000);
+                        return;
+                    }
+
+                    if (!TryEstimateThresholdForCircleROI(t.Image, t, targetParameters, targetRoi, out double circleThreshold))
+                    {
+                        NoticeBox.Show($"圆{circleIndex}未采集到有效边缘幅值，请检查ROI和搜索深度", "提示", MessageBoxIcon.Warning, true, 6000);
+                        return;
+                    }
+
+                    targetParameters.MetrologyMeasureThreshold = (int)Math.Round(circleThreshold);
+                    NoticeBox.Show($"圆{circleIndex}自动阈值完成\n采用阈值: {targetParameters.MetrologyMeasureThreshold}",
+                        "自动阈值", MessageBoxIcon.Success, true, 6000);
+                    return;
+                }
+
                 var thresholdList = new List<double>();
                 var detailList = new List<string>();
 
@@ -1707,6 +1829,29 @@ namespace BusbarCompressionSystem.Model.FaraVision
             }
         }
 
+        private void CopyDimensionCircleMetrologyParameters_Click(object sender, RoutedEventArgs e)
+        {
+            if (!EnsureEditable() || t == null)
+            {
+                return;
+            }
+
+            string direction = (sender as FrameworkElement)?.Tag as string;
+            var circle1 = t.GetDimensionCircleMetrologyParameters(1);
+            var circle2 = t.GetDimensionCircleMetrologyParameters(2);
+
+            if (direction == "circle1-to-circle2")
+            {
+                circle2.CopyFrom(circle1);
+                NoticeBox.Show("圆1运行参数已复制到圆2", "参数复制", MessageBoxIcon.Success, true, 4000);
+            }
+            else if (direction == "circle2-to-circle1")
+            {
+                circle1.CopyFrom(circle2);
+                NoticeBox.Show("圆2运行参数已复制到圆1", "参数复制", MessageBoxIcon.Success, true, 4000);
+            }
+        }
+
         /// <summary>
         /// 生成手动尺寸测试结果提示。
         /// 动态密码编辑会话展示原始值、固定补偿和最终值，供工程人员核对修正口径；
@@ -1731,20 +1876,30 @@ namespace BusbarCompressionSystem.Model.FaraVision
         }
 
         /// <summary>
-        /// 在只读查看会话切换直线参数页签后，对延迟创建的页签内容重新应用只读状态。
-        /// 页签导航保持可用，滑块、下拉框、自动阈值和参数复制继续受动态密码编辑权限控制。
+        /// 在只读查看会话切换 Metrology 参数页签后，对延迟创建的页签内容重新应用只读状态。
+        ///
+        /// 为什么必须存在：参数页签内容使用 ContentTemplate，模板只在页签被选中时才展开，
+        /// Slider / ComboBox 此刻才生成视觉树。窗口加载时调用的 <see cref="ApplyReadOnlyState"/>
+        /// 遍历不到这些尚未生成的控件，因此需要本处理器在切换后补禁用。
+        ///
+        /// 适用范围：直线参数页与圆参数页共用本处理器，两者的内容结构一致。
+        /// 新增参数页签的 TabControl 必须在 XAML 中挂接 SelectionChanged，否则只读会话下会出现可拖动参数。
+        /// 页签导航保持可用，仅参数编辑控件受动态密码编辑权限控制。
         /// </summary>
-        /// <param name="sender">尺寸测量直线参数页签控件。</param>
+        /// <param name="sender">尺寸测量 Metrology 参数页签控件（直线或圆）。</param>
         /// <param name="e">当前页签选择变化事件参数。</param>
-        private void DimensionLineMetrologyTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        private void DimensionMetrologyTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             if (!_isReadOnly)
             {
                 return;
             }
 
+            // 模板展开发生在当前布局/输入处理之后，必须延后到 Loaded 优先级再遍历视觉树，
+            // 否则取到的仍是切换前的可视内容，新页签的控件依然没有被禁用。
+            // 全量遍历工具参数面板即可覆盖新页签内容；面板范围有限，重复遍历代价可以忽略。
             Dispatcher.BeginInvoke(
-                new Action(ApplyReadOnlyState),
+                new Action(() => ApplyReadOnlyToElement(ToolParameterPanel)),
                 System.Windows.Threading.DispatcherPriority.Loaded);
         }
 
@@ -1859,6 +2014,116 @@ namespace BusbarCompressionSystem.Model.FaraVision
 
             // 使用分位数的保守系数，减少误检风险
             double estimated = p60 * 0.6;
+            threshold = Math.Max(5, Math.Min(100, estimated));
+            return true;
+        }
+
+        /// <summary>
+        /// 根据圆 ROI 与圆运行参数估算边缘梯度阈值。
+        /// 沿圆周均匀取点，用径向卡尺以低阈值采集幅值，取 60 分位数并乘保守系数；
+        /// 与直线侧估算共用同一口径，仅采样方向由沿线垂直改为沿圆径向。
+        /// </summary>
+        private bool TryEstimateThresholdForCircleROI(
+            HObject image,
+            ToolModel tool,
+            IMetrologyCircleParameters parameters,
+            ROI roi,
+            out double threshold)
+        {
+            threshold = 0;
+            if (image == null || roi == null || parameters == null)
+            {
+                return false;
+            }
+
+            double centerRow, centerCol, radius;
+            if (roi.Type == ROIType.Circle && roi.CircleRadius > 0)
+            {
+                centerRow = roi.CircleCenterRow;
+                centerCol = roi.CircleCenterCol;
+                radius = roi.CircleRadius;
+            }
+            else
+            {
+                centerRow = (roi.Row1 + roi.Row2) / 2.0;
+                centerCol = (roi.Col1 + roi.Col2) / 2.0;
+                radius = Math.Min(Math.Abs(roi.Row2 - roi.Row1), Math.Abs(roi.Col2 - roi.Col1)) / 2.0;
+            }
+
+            if (radius <= parameters.MetrologyMeasureLength1)
+            {
+                return false;
+            }
+
+            int sampleCount = Math.Max(5, Math.Min(parameters.MetrologyNumMeasures, 15));
+            var amplitudes = new List<double>();
+
+            HTuple width, height;
+            HOperatorSet.GetImageSize(image, out width, out height);
+
+            double halfLen1 = Math.Max(1, parameters.MetrologyMeasureLength1);
+            double halfLen2 = Math.Max(1, parameters.MetrologyMeasureLength2);
+
+            for (int i = 0; i < sampleCount; i++)
+            {
+                double angle = 2.0 * Math.PI * i / sampleCount;
+                double sampleRow = centerRow + radius * Math.Sin(angle);
+                double sampleCol = centerCol + radius * Math.Cos(angle);
+
+                HTuple measureHandle = null;
+                try
+                {
+                    HOperatorSet.GenMeasureRectangle2(
+                        sampleRow,
+                        sampleCol,
+                        angle,
+                        halfLen1,
+                        halfLen2,
+                        width,
+                        height,
+                        tool.SubPixelAccuracy ? "bicubic" : "nearest_neighbor",
+                        out measureHandle
+                    );
+
+                    HTuple rowEdge, colEdge, amplitude, distance;
+                    HOperatorSet.MeasurePos(
+                        image,
+                        measureHandle,
+                        parameters.MetrologyMeasureSigma,
+                        1,          // 尽量低阈值采样更多幅值
+                        "all",
+                        "all",
+                        out rowEdge,
+                        out colEdge,
+                        out amplitude,
+                        out distance
+                    );
+
+                    if (amplitude != null && amplitude.Length > 0)
+                    {
+                        for (int j = 0; j < amplitude.Length; j++)
+                        {
+                            amplitudes.Add(Math.Abs(amplitude[j].D));
+                        }
+                    }
+                }
+                finally
+                {
+                    if (measureHandle != null)
+                    {
+                        try { HOperatorSet.CloseMeasure(measureHandle); } catch { }
+                    }
+                }
+            }
+
+            if (amplitudes.Count == 0)
+            {
+                return false;
+            }
+
+            amplitudes.Sort();
+            int idx = (int)Math.Floor((amplitudes.Count - 1) * 0.6);
+            double estimated = amplitudes[idx] * 0.6;
             threshold = Math.Max(5, Math.Min(100, estimated));
             return true;
         }
@@ -2081,6 +2346,7 @@ namespace BusbarCompressionSystem.Model.FaraVision
 
             ApplyMeasureTypeToROIType();
             t.NormalizeDimensionLineMetrologyParametersForProjectLoad(out _);
+            t.NormalizeDimensionCircleMetrologyParametersForProjectLoad(out _);
             UpdateROIParamsUIVisibility();
             refreshrectangle();
             ResetDrawingStates();

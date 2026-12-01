@@ -13,7 +13,7 @@ using BusbarCompressionSystem.Model.FaraVision;
 
 namespace BusbarCompressionSystem.Model.FaraVision.Tool
 {
-    public class ToolModel : ObservableObject, IMetrologyLineParameters
+    public class ToolModel : ObservableObject, IMetrologyLineParameters, IMetrologyCircleParameters
     {
         [XmlElement("工具模式")]
         public TestModes TestMode { set; get; } = TestModes.二维码;
@@ -591,6 +591,28 @@ namespace BusbarCompressionSystem.Model.FaraVision.Tool
         public DimensionLineMetrologyParameters DimensionLine2MetrologyParameters { set; get; } = new DimensionLineMetrologyParameters();
 
         /// <summary>
+        /// 圆心类尺寸测量的圆参数结构版本。
+        /// 版本 0 表示工程沿用共享 Metrology 参数；版本 1 表示圆1与圆2分别从工程 XML 读取运行参数。
+        /// 共享字段中的 MetrologyTolerance 不参与圆参数迁移，仅保留给历史工程兼容读取。
+        /// </summary>
+        [XmlElement("尺寸测量圆参数版本")]
+        public int DimensionCircleMetrologyParameterVersion { set; get; } = 0;
+
+        /// <summary>
+        /// 圆心类尺寸测量中圆1的找边与拟合参数，随工程 XML 保存。
+        /// 直线到圆心与圆心到圆心共用圆1参数，确保预览与正式测量口径一致。
+        /// </summary>
+        [XmlElement("尺寸测量圆1运行参数")]
+        public DimensionCircleMetrologyParameters DimensionCircle1MetrologyParameters { set; get; } = new DimensionCircleMetrologyParameters();
+
+        /// <summary>
+        /// 圆心类尺寸测量中圆2的找边与拟合参数，仅圆心到圆心使用。
+        /// 两圆可分别设置边缘极性、阈值与卡尺数量，适应不同成像质量。
+        /// </summary>
+        [XmlElement("尺寸测量圆2运行参数")]
+        public DimensionCircleMetrologyParameters DimensionCircle2MetrologyParameters { set; get; } = new DimensionCircleMetrologyParameters();
+
+        /// <summary>
         /// 最终测量值（单位：mm），由原始毫米测量值叠加固定补偿得到。
         /// 主界面、结果图片、尺寸判定和结果日志使用该值；固定补偿默认值为 0，历史工程保持原有测量口径。
         /// </summary>
@@ -696,6 +718,34 @@ namespace BusbarCompressionSystem.Model.FaraVision.Tool
         /// </summary>
         [XmlIgnore]
         public int LastDimensionLine2EdgePointCount { set; get; } = 0;
+
+        /// <summary>
+        /// 运行态：圆1最近一次 Metrology 拟合分数，范围 0～1；不可用时为 NaN。
+        /// 诊断日志用该值区分阈值、极性或边缘质量造成的圆检测波动，不参与工程保存和尺寸判定。
+        /// </summary>
+        [XmlIgnore]
+        public double LastDimensionCircle1FitScore { set; get; } = double.NaN;
+
+        /// <summary>
+        /// 运行态：圆2最近一次 Metrology 拟合分数，范围 0～1；不可用时为 NaN。
+        /// 该值只服务配置验证与生产追溯，不改变工具 OK、NG、NG2 判定口径。
+        /// </summary>
+        [XmlIgnore]
+        public double LastDimensionCircle2FitScore { set; get; } = double.NaN;
+
+        /// <summary>
+        /// 运行态：圆1最近一次拟合返回的有效边缘点数量。
+        /// 诊断日志结合卡尺数量记录该值，用于判断采样覆盖与边缘命中情况。
+        /// </summary>
+        [XmlIgnore]
+        public int LastDimensionCircle1EdgePointCount { set; get; } = 0;
+
+        /// <summary>
+        /// 运行态：圆2最近一次拟合返回的有效边缘点数量。
+        /// 该值只反映本次找边输入质量，不改变工具判定结果。
+        /// </summary>
+        [XmlIgnore]
+        public int LastDimensionCircle2EdgePointCount { set; get; } = 0;
 
         /// <summary>
         /// 运行态：尺寸测量在线图找边失败后，是否已经执行落盘图复测。
@@ -910,7 +960,8 @@ namespace BusbarCompressionSystem.Model.FaraVision.Tool
         public bool ShowMetrologyDebugInfo { set; get; } = true;
 
         /// <summary>
-        /// 将共享 Metrology 参数迁移为直线到直线尺寸测量的双侧运行参数。
+        /// 将共享 Metrology 参数迁移为尺寸测量的直线双侧运行参数。
+        /// 直线到直线与直线到圆心都需要直线参数：前者用两条线求距，后者用直线1与圆求距。
         /// 旧工程和新建工具的版本 0 配置会把同一组值复制到直线1与直线2；版本 1 配置保持两侧各自保存的值。
         /// 该迁移只改变尺寸测量的参数归属，不改变 ROI、标定比例、尺寸上下限和距离计算口径。
         /// </summary>
@@ -918,7 +969,9 @@ namespace BusbarCompressionSystem.Model.FaraVision.Tool
         /// <returns>true 表示已从共享参数生成双侧参数；false 表示当前双侧参数可直接使用。</returns>
         public bool NormalizeDimensionLineMetrologyParametersForProjectLoad(out string adjustmentSummary)
         {
-            if (TestMode != TestModes.尺寸测量 || MeasureType != DimensionMeasureType.直线到直线)
+            bool usesLineParameters = MeasureType == DimensionMeasureType.直线到直线 ||
+                                      MeasureType == DimensionMeasureType.直线到圆心;
+            if (TestMode != TestModes.尺寸测量 || !usesLineParameters)
             {
                 adjustmentSummary = string.Empty;
                 return false;
@@ -1000,11 +1053,13 @@ namespace BusbarCompressionSystem.Model.FaraVision.Tool
         }
 
         /// <summary>
-        /// 双侧参数节点只随直线到直线尺寸工具写入工程 XML，其他工具继续保持现有 XML 范围。
+        /// 双侧直线参数节点随直线到直线和直线到圆心尺寸工具写入工程 XML，其他工具保持现有范围。
         /// </summary>
         public bool ShouldSerializeDimensionLineMetrologyParameterVersion()
         {
-            return TestMode == TestModes.尺寸测量 && MeasureType == DimensionMeasureType.直线到直线;
+            return TestMode == TestModes.尺寸测量 &&
+                   (MeasureType == DimensionMeasureType.直线到直线 ||
+                    MeasureType == DimensionMeasureType.直线到圆心);
         }
 
         /// <summary>直线1运行参数与双侧参数版本使用相同的 XML 适用范围。</summary>
@@ -1017,6 +1072,108 @@ namespace BusbarCompressionSystem.Model.FaraVision.Tool
         public bool ShouldSerializeDimensionLine2MetrologyParameters()
         {
             return ShouldSerializeDimensionLineMetrologyParameterVersion();
+        }
+
+        /// <summary>
+        /// 将共享 Metrology 参数迁移为圆心类尺寸测量的双侧圆运行参数。
+        /// 直线到圆心与圆心到圆心都需要圆参数：前者检测圆2，后者检测两个圆。
+        /// 版本 0 工程把共享字段的同名参数复制到圆1与圆2；MetrologyTolerance 不属于圆算子参数，不参与迁移。
+        /// </summary>
+        /// <param name="adjustmentSummary">发生迁移时返回兼容说明，供工程加载日志追溯。</param>
+        /// <returns>true 表示已从共享参数生成双侧圆参数；false 表示当前双侧参数可直接使用。</returns>
+        public bool NormalizeDimensionCircleMetrologyParametersForProjectLoad(out string adjustmentSummary)
+        {
+            bool usesCircleParameters = MeasureType == DimensionMeasureType.直线到圆心 ||
+                                        MeasureType == DimensionMeasureType.圆心到圆心;
+            if (TestMode != TestModes.尺寸测量 || !usesCircleParameters)
+            {
+                adjustmentSummary = string.Empty;
+                return false;
+            }
+
+            if (DimensionCircle1MetrologyParameters == null)
+            {
+                DimensionCircle1MetrologyParameters = new DimensionCircleMetrologyParameters();
+                RaisePropertyChanged(() => DimensionCircle1MetrologyParameters);
+            }
+            if (DimensionCircle2MetrologyParameters == null)
+            {
+                DimensionCircle2MetrologyParameters = new DimensionCircleMetrologyParameters();
+                RaisePropertyChanged(() => DimensionCircle2MetrologyParameters);
+            }
+
+            if (DimensionCircleMetrologyParameterVersion >= 1)
+            {
+                adjustmentSummary = string.Empty;
+                return false;
+            }
+
+            DimensionCircle1MetrologyParameters.CopyFrom(this);
+            DimensionCircle2MetrologyParameters.CopyFrom(this);
+            DimensionCircleMetrologyParameterVersion = 1;
+            adjustmentSummary = "共享 Metrology 参数已复制到圆1和圆2（包含径向和切向搜索范围，MetrologyTolerance 保留原值）";
+            return true;
+        }
+
+        /// <summary>
+        /// 获取圆心类尺寸测量指定圆的运行参数。
+        /// 在线测量、预览和自动阈值共用该入口；版本 0 工程会先完成双侧参数迁移。
+        /// </summary>
+        /// <param name="circleIndex">圆对象序号；1 对应圆1，2 对应圆2。</param>
+        /// <returns>可直接传入圆 Metrology 检测流程的参数对象。</returns>
+        /// <exception cref="ArgumentOutOfRangeException">circleIndex 超出 1～2 时抛出。</exception>
+        public DimensionCircleMetrologyParameters GetDimensionCircleMetrologyParameters(int circleIndex)
+        {
+            NormalizeDimensionCircleMetrologyParametersForProjectLoad(out _);
+
+            if (circleIndex == 1)
+            {
+                return DimensionCircle1MetrologyParameters;
+            }
+
+            if (circleIndex == 2)
+            {
+                return DimensionCircle2MetrologyParameters;
+            }
+
+            throw new ArgumentOutOfRangeException(nameof(circleIndex), "尺寸测量圆序号须为1或2");
+        }
+
+        /// <summary>
+        /// 将圆1运行参数写入历史共享字段，供较早版本程序回退读取同一 Tool XML。
+        /// Tolerance 字段不属于圆算子参数，保持原值不做回写。
+        /// </summary>
+        public void MirrorDimensionCircle1ParametersToLegacyFields()
+        {
+            DimensionCircleMetrologyParameters circle1Parameters = GetDimensionCircleMetrologyParameters(1);
+            MetrologyNumMeasures = circle1Parameters.MetrologyNumMeasures;
+            MetrologyMeasureSigma = circle1Parameters.MetrologyMeasureSigma;
+            MetrologyMeasureThreshold = circle1Parameters.MetrologyMeasureThreshold;
+            MetrologyMeasureTransition = circle1Parameters.MetrologyMeasureTransition;
+            MetrologyMeasureSelect = circle1Parameters.MetrologyMeasureSelect;
+            MetrologyMinScore = circle1Parameters.MetrologyMinScore;
+            MetrologyMeasureLength1 = circle1Parameters.MetrologyMeasureLength1;
+            MetrologyMeasureLength2 = circle1Parameters.MetrologyMeasureLength2;
+        }
+
+        /// <summary>圆参数节点只随圆心类尺寸工具写入工程 XML。</summary>
+        public bool ShouldSerializeDimensionCircleMetrologyParameterVersion()
+        {
+            return TestMode == TestModes.尺寸测量 &&
+                   (MeasureType == DimensionMeasureType.直线到圆心 ||
+                    MeasureType == DimensionMeasureType.圆心到圆心);
+        }
+
+        /// <summary>圆1运行参数与圆参数版本使用相同的 XML 适用范围。</summary>
+        public bool ShouldSerializeDimensionCircle1MetrologyParameters()
+        {
+            return ShouldSerializeDimensionCircleMetrologyParameterVersion();
+        }
+
+        /// <summary>圆2运行参数与圆参数版本使用相同的 XML 适用范围。</summary>
+        public bool ShouldSerializeDimensionCircle2MetrologyParameters()
+        {
+            return ShouldSerializeDimensionCircleMetrologyParameterVersion();
         }
 
         #endregion
@@ -1302,6 +1459,166 @@ namespace BusbarCompressionSystem.Model.FaraVision.Tool
         /// </summary>
         /// <param name="source">作为复制来源的直线 Metrology 参数。</param>
         public void CopyFrom(IMetrologyLineParameters source)
+        {
+            if (source == null)
+            {
+                return;
+            }
+
+            MetrologyNumMeasures = source.MetrologyNumMeasures;
+            MetrologyMeasureSigma = source.MetrologyMeasureSigma;
+            MetrologyMeasureThreshold = source.MetrologyMeasureThreshold;
+            MetrologyMeasureTransition = source.MetrologyMeasureTransition;
+            MetrologyMeasureSelect = source.MetrologyMeasureSelect;
+            MetrologyMinScore = source.MetrologyMinScore;
+            MetrologyMeasureLength1 = source.MetrologyMeasureLength1;
+            MetrologyMeasureLength2 = source.MetrologyMeasureLength2;
+        }
+    }
+
+    /// <summary>
+    /// HALCON 圆 Metrology 运行参数契约。
+    /// 字段与直线契约同构但语义按圆算子定义：MeasureLength1 为径向搜索半长度（须小于圆半径），
+    /// MeasureLength2 为切向覆盖半宽度。ToolModel 实现该契约以保留共享参数迁移来源，
+    /// DimensionCircleMetrologyParameters 实现该契约以支持圆心类的双侧独立配置。
+    /// </summary>
+    public interface IMetrologyCircleParameters
+    {
+        /// <summary>获取沿圆周分布的卡尺数量。</summary>
+        int MetrologyNumMeasures { get; }
+
+        /// <summary>获取找边前使用的高斯平滑系数。</summary>
+        double MetrologyMeasureSigma { get; }
+
+        /// <summary>获取边缘梯度阈值。</summary>
+        int MetrologyMeasureThreshold { get; }
+
+        /// <summary>获取边缘亮暗过渡方向。</summary>
+        string MetrologyMeasureTransition { get; }
+
+        /// <summary>获取同一卡尺内的边缘候选选择策略。</summary>
+        string MetrologyMeasureSelect { get; }
+
+        /// <summary>获取 Metrology 拟合质量下限。</summary>
+        double MetrologyMinScore { get; }
+
+        /// <summary>获取垂直于圆边缘的卡尺搜索半长度，单位 px；须小于初始半径。</summary>
+        int MetrologyMeasureLength1 { get; }
+
+        /// <summary>获取沿圆切线方向的卡尺覆盖半宽度，单位 px。</summary>
+        int MetrologyMeasureLength2 { get; }
+    }
+
+    /// <summary>
+    /// 圆心类尺寸测量单个圆的 HALCON Metrology 配方。
+    /// 每个实例随 Tool XML 保存，分别控制一侧圆 ROI 的卡尺分布、滤波、边缘选择和拟合门槛；
+    /// 尺寸标定、上下限与圆心距计算继续由 ToolModel 统一管理。
+    /// </summary>
+    public class DimensionCircleMetrologyParameters : ObservableObject, IMetrologyCircleParameters
+    {
+        private int _metrologyNumMeasures = 20;
+        private double _metrologyMeasureSigma = 2.0;
+        private int _metrologyMeasureThreshold = 20;
+        private string _metrologyMeasureTransition = "uniform";
+        private string _metrologyMeasureSelect = "all";
+        private double _metrologyMinScore = 0.4;
+        private int _metrologyMeasureLength1 = 10;
+        private int _metrologyMeasureLength2 = 5;
+
+        /// <summary>沿当前圆 ROI 分布的卡尺数量，影响采样密度和执行耗时。</summary>
+        [XmlElement("卡尺数量")]
+        public int MetrologyNumMeasures
+        {
+            get { return _metrologyNumMeasures; }
+            set { Set(ref _metrologyNumMeasures, value); }
+        }
+
+        /// <summary>找边前的高斯平滑系数，用于平衡噪声抑制与边缘细节。</summary>
+        [XmlElement("高斯平滑")]
+        public double MetrologyMeasureSigma
+        {
+            get { return _metrologyMeasureSigma; }
+            set { Set(ref _metrologyMeasureSigma, value); }
+        }
+
+        /// <summary>边缘梯度阈值；较高值过滤弱边缘，较低值保留更多候选边缘。</summary>
+        [XmlElement("边缘阈值")]
+        public int MetrologyMeasureThreshold
+        {
+            get { return _metrologyMeasureThreshold; }
+            set { Set(ref _metrologyMeasureThreshold, value); }
+        }
+
+        /// <summary>边缘亮暗过渡方向，可按两侧实际灰度方向分别配置。</summary>
+        [XmlElement("边缘过渡类型")]
+        public string MetrologyMeasureTransition
+        {
+            get { return _metrologyMeasureTransition; }
+            set { Set(ref _metrologyMeasureTransition, value); }
+        }
+
+        /// <summary>同一卡尺内的边缘选择策略。</summary>
+        [XmlElement("边缘选择")]
+        public string MetrologyMeasureSelect
+        {
+            get { return _metrologyMeasureSelect; }
+            set { Set(ref _metrologyMeasureSelect, value); }
+        }
+
+        /// <summary>Metrology 拟合质量下限，范围 0～1；低于该门槛时圆检测失败。</summary>
+        [XmlElement("最小分数")]
+        public double MetrologyMinScore
+        {
+            get { return _metrologyMinScore; }
+            set { Set(ref _metrologyMinScore, value); }
+        }
+
+        /// <summary>垂直于圆边缘的卡尺搜索半长度，单位 px；须小于初始半径。</summary>
+        [XmlElement("径向搜索半长度px")]
+        public int MetrologyMeasureLength1
+        {
+            get { return _metrologyMeasureLength1; }
+            set { Set(ref _metrologyMeasureLength1, value); }
+        }
+
+        /// <summary>沿圆切线方向的卡尺覆盖半宽度，单位 px。</summary>
+        [XmlElement("切向覆盖半宽度px")]
+        public int MetrologyMeasureLength2
+        {
+            get { return _metrologyMeasureLength2; }
+            set { Set(ref _metrologyMeasureLength2, value); }
+        }
+
+        /// <summary>
+        /// 从共享参数创建一份单侧圆配方，供工程升级与新建工具初始化。
+        /// </summary>
+        /// <param name="source">提供共享 Metrology 值的工具或单侧参数对象。</param>
+        /// <returns>包含相同运行值的独立参数对象。</returns>
+        public static DimensionCircleMetrologyParameters FromSharedParameters(IMetrologyCircleParameters source)
+        {
+            if (source == null)
+            {
+                return new DimensionCircleMetrologyParameters();
+            }
+
+            return new DimensionCircleMetrologyParameters
+            {
+                MetrologyNumMeasures = source.MetrologyNumMeasures,
+                MetrologyMeasureSigma = source.MetrologyMeasureSigma,
+                MetrologyMeasureThreshold = source.MetrologyMeasureThreshold,
+                MetrologyMeasureTransition = source.MetrologyMeasureTransition,
+                MetrologyMeasureSelect = source.MetrologyMeasureSelect,
+                MetrologyMinScore = source.MetrologyMinScore,
+                MetrologyMeasureLength1 = source.MetrologyMeasureLength1,
+                MetrologyMeasureLength2 = source.MetrologyMeasureLength2
+            };
+        }
+
+        /// <summary>
+        /// 从共享参数复制运行值，并逐项通知 WPF 更新显示。
+        /// Tolerance 字段不属于圆算子参数，不在复制范围内。
+        /// </summary>
+        public void CopyFrom(IMetrologyCircleParameters source)
         {
             if (source == null)
             {

@@ -53,16 +53,40 @@
                         <ColumnDefinition Width="Auto" MinWidth="60"/>
                     </Grid.ColumnDefinitions>
 
-                    <TextBlock Grid.Row="0" Grid.Column="0" VerticalAlignment="Center" Margin="0,5"
-                               ToolTip="垂直于ROI线的搜索深度（半长度），越大容错越高，杂边进入搜索区的概率也会增加">垂直搜索深度:</TextBlock>
+                    <TextBlock Grid.Row="0" Grid.Column="0" VerticalAlignment="Center" Margin="0,5">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="Text" Value="垂直搜索深度:"/>
+                                <Setter Property="ToolTip" Value="从所画直线向两侧查找边缘的距离；调大可以找到偏离较远的边缘，也可能找到其他边缘。单位：像素。"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Tag, RelativeSource={RelativeSource AncestorType=ContentControl}}" Value="circle">
+                                        <Setter Property="Text" Value="向内外找边范围:"/>
+                                        <Setter Property="ToolTip" Value="从所画圆向内、向外各查找多远；调大可以找到偏离较远的圆边，也可能找到其他边缘。该值必须小于所画圆的半径，单位：像素。"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
                     <Slider Grid.Row="0" Grid.Column="1" Minimum="5" Maximum="500" Margin="4,2"
                             Value="{Binding MetrologyMeasureLength1}" TickFrequency="1" IsSnapToTickEnabled="True"
                             ValueChanged="MetrologyParameter_Changed"/>
                     <TextBlock Grid.Row="0" Grid.Column="2" Text="{Binding MetrologyMeasureLength1, StringFormat='{}{0}像素'}"
                                VerticalAlignment="Center" Margin="5,0,0,0"/>
 
-                    <TextBlock Grid.Row="1" Grid.Column="0" VerticalAlignment="Center" Margin="0,5"
-                               ToolTip="沿ROI线方向的卡尺覆盖半宽度，结合ROI长度设置可控制相邻采样区域的重叠程度">沿线覆盖半宽:</TextBlock>
+                    <TextBlock Grid.Row="1" Grid.Column="0" VerticalAlignment="Center" Margin="0,5">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="Text" Value="沿线覆盖半宽:"/>
+                                <Setter Property="ToolTip" Value="每个找边位置沿直线方向覆盖的半宽；调大会扩大取样范围。单位：像素。"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Tag, RelativeSource={RelativeSource AncestorType=ContentControl}}" Value="circle">
+                                        <Setter Property="Text" Value="沿圆周取样半宽:"/>
+                                        <Setter Property="ToolTip" Value="每个找边位置沿圆周切线方向覆盖的半宽；调大会扩大取样范围。单位：像素。"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
                     <Slider Grid.Row="1" Grid.Column="1" Minimum="2" Maximum="200" Margin="4,2"
                             Value="{Binding MetrologyMeasureLength2}" TickFrequency="1" IsSnapToTickEnabled="True"
                             ValueChanged="MetrologyParameter_Changed"/>
@@ -70,7 +94,7 @@
                                VerticalAlignment="Center" Margin="5,0,0,0"/>
 
                     <TextBlock Grid.Row="2" Grid.Column="0" VerticalAlignment="Center" Margin="0,5"
-                               ToolTip="沿当前直线ROI分布的卡尺数量；数量决定采样密度和执行耗时">卡尺数量:</TextBlock>
+                               ToolTip="沿所画线或圆分布的找边位置数量；数量越多，取样越密，检测时间也可能增加。">找边位置数量:</TextBlock>
                     <Slider Grid.Row="2" Grid.Column="1" Minimum="5" Maximum="50" Margin="4,2"
                             Value="{Binding MetrologyNumMeasures}" TickFrequency="1" IsSnapToTickEnabled="True"
                             ValueChanged="MetrologyParameter_Changed"/>
@@ -78,7 +102,7 @@
                                VerticalAlignment="Center" Margin="5,0,0,0"/>
 
                     <TextBlock Grid.Row="3" Grid.Column="0" VerticalAlignment="Center" Margin="0,5"
-                               ToolTip="灰度梯度低于该值的边缘不会进入本侧拟合；两侧可按各自清晰度独立设置">边缘阈值:</TextBlock>
+                               ToolTip="控制边缘需要多清晰才会被找到；调大可过滤较弱的边缘，调小可找到较弱的边缘，也可能带入杂边。">边缘阈值:</TextBlock>
                     <Slider Grid.Row="3" Grid.Column="1" Minimum="5" Maximum="100" Margin="4,2"
                             Value="{Binding MetrologyMeasureThreshold}" TickFrequency="5" IsSnapToTickEnabled="True"
                             ValueChanged="MetrologyParameter_Changed"/>
@@ -86,7 +110,7 @@
                                VerticalAlignment="Center" Margin="5,0,0,0"/>
 
                     <TextBlock Grid.Row="4" Grid.Column="0" VerticalAlignment="Center" Margin="0,5"
-                               ToolTip="用于边缘检测前的图像平滑；较大值强化噪声抑制，较小值保留细节">高斯平滑:</TextBlock>
+                               ToolTip="找边前先平滑图像；调大可减少图像噪点的影响，调小可保留更多边缘细节。">图像平滑:</TextBlock>
                     <Slider Grid.Row="4" Grid.Column="1" Minimum="0.5" Maximum="5" Margin="4,2"
                             Value="{Binding MetrologyMeasureSigma}" TickFrequency="0.5" IsSnapToTickEnabled="True"
                             ValueChanged="MetrologyParameter_Changed"/>
@@ -94,7 +118,7 @@
                                VerticalAlignment="Center" Margin="5,0,0,0"/>
 
                     <TextBlock Grid.Row="5" Grid.Column="0" VerticalAlignment="Center" Margin="0,5"
-                               ToolTip="按当前ROI方向定义边缘亮暗过渡，可为两条边分别选择">边缘过渡:</TextBlock>
+                               ToolTip="选择找边方向上的亮暗变化；根据图像中的实际边缘选择，双向表示允许两种变化方向。">边缘亮暗变化:</TextBlock>
                     <ComboBox Grid.Row="5" Grid.Column="1" Grid.ColumnSpan="2" Margin="4,2"
                               SelectedValue="{Binding MetrologyMeasureTransition}" SelectedValuePath="Tag"
                               SelectionChanged="MetrologyParameter_Changed">
@@ -105,7 +129,7 @@
                     </ComboBox>
 
                     <TextBlock Grid.Row="6" Grid.Column="0" VerticalAlignment="Center" Margin="0,5"
-                               ToolTip="选择当前卡尺内参与拟合的边缘候选">边缘选择:</TextBlock>
+                               ToolTip="同一个找边位置找到多条边缘时，选择全部、第一个或最后一个边缘参与计算。">边缘选择:</TextBlock>
                     <ComboBox Grid.Row="6" Grid.Column="1" Grid.ColumnSpan="2" Margin="4,2"
                               SelectedValue="{Binding MetrologyMeasureSelect}" SelectedValuePath="Tag"
                               SelectionChanged="MetrologyParameter_Changed">
@@ -115,7 +139,7 @@
                     </ComboBox>
 
                     <TextBlock Grid.Row="7" Grid.Column="0" VerticalAlignment="Center" Margin="0,5"
-                               ToolTip="本侧拟合质量门槛，范围0.1至1.0；低于该值时尺寸工具进入测量失败状态">最小分数:</TextBlock>
+                               ToolTip="找到的边缘与结果的匹配程度需达到此值；调高要求更严格，低于此值时测量失败。">最低匹配分数:</TextBlock>
                     <Slider Grid.Row="7" Grid.Column="1" Minimum="0.1" Maximum="1.0" Margin="4,2"
                             Value="{Binding MetrologyMinScore}" TickFrequency="0.1" IsSnapToTickEnabled="True"
                             ValueChanged="MetrologyParameter_Changed"/>
@@ -786,20 +810,20 @@
                             <Expander Grid.Row="8" Grid.ColumnSpan="2" Header="Metrology参数（高级设置）" IsExpanded="True" Margin="0,10,0,0">
                                 <StackPanel Margin="8,5">
                                     <TabControl x:Name="DimensionLineMetrologyTabs" Visibility="Collapsed"
-                                                SelectionChanged="DimensionLineMetrologyTabs_SelectionChanged">
-                                        <TabItem Header="直线1">
+                                                SelectionChanged="DimensionMetrologyTabs_SelectionChanged">
+                                        <TabItem x:Name="DimensionLine1Tab" Header="直线1">
                                             <StackPanel Margin="6">
                                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                                                     <Button Content="自动阈值" Tag="line1" Click="AutoMetrologyThreshold_Click" Margin="2" Padding="8,3"
-                                                            ToolTip="根据模板图中的直线1 ROI 与直线1卡尺参数估算边缘阈值"/>
-                                                    <Button Content="复制到直线2" Tag="line1-to-line2" Click="CopyDimensionLineMetrologyParameters_Click" Margin="2" Padding="8,3"
+                                                            ToolTip="根据当前模板图中的直线 ROI 与直线参数估算边缘阈值"/>
+                                                    <Button x:Name="CopyLine1ToLine2Button" Content="复制到直线2" Tag="line1-to-line2" Click="CopyDimensionLineMetrologyParameters_Click" Margin="2" Padding="8,3"
                                                             ToolTip="把直线1运行参数复制到直线2；两侧ROI和标定数据保持当前值"/>
                                                 </StackPanel>
                                                 <ContentControl Content="{Binding DimensionLine1MetrologyParameters}"
                                                                 ContentTemplate="{StaticResource MetrologyLineParameterTemplate}"/>
                                             </StackPanel>
                                         </TabItem>
-                                        <TabItem Header="直线2">
+                                        <TabItem x:Name="DimensionLine2Tab" Header="直线2">
                                             <StackPanel Margin="6">
                                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                                                     <Button Content="自动阈值" Tag="line2" Click="AutoMetrologyThreshold_Click" Margin="2" Padding="8,3"
@@ -808,6 +832,34 @@
                                                             ToolTip="把直线2运行参数复制到直线1；两侧ROI和标定数据保持当前值"/>
                                                 </StackPanel>
                                                 <ContentControl Content="{Binding DimensionLine2MetrologyParameters}"
+                                                                ContentTemplate="{StaticResource MetrologyLineParameterTemplate}"/>
+                                            </StackPanel>
+                                        </TabItem>
+                                    </TabControl>
+
+                                    <TabControl x:Name="DimensionCircleMetrologyTabs" Visibility="Collapsed"
+                                                SelectionChanged="DimensionMetrologyTabs_SelectionChanged">
+                                        <TabItem x:Name="DimensionCircle1Tab" Header="圆1">
+                                            <StackPanel Margin="6">
+                                                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                                    <Button Content="自动阈值" Tag="circle1" Click="AutoMetrologyThreshold_Click" Margin="2" Padding="8,3"
+                                                            ToolTip="根据模板图中所画的圆估算边缘阈值，并填入当前圆的参数。"/>
+                                                    <Button x:Name="CopyCircle1ToCircle2Button" Content="复制到圆2" Tag="circle1-to-circle2" Click="CopyDimensionCircleMetrologyParameters_Click" Margin="2" Padding="8,3"
+                                                            ToolTip="将圆1的找边设置复制给圆2，已画的圆和标定数据保持原样。"/>
+                                                </StackPanel>
+                                                <ContentControl Tag="circle" Content="{Binding DimensionCircle1MetrologyParameters}"
+                                                                ContentTemplate="{StaticResource MetrologyLineParameterTemplate}"/>
+                                            </StackPanel>
+                                        </TabItem>
+                                        <TabItem x:Name="DimensionCircle2Tab" Header="圆2">
+                                            <StackPanel Margin="6">
+                                                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                                    <Button Content="自动阈值" Tag="circle2" Click="AutoMetrologyThreshold_Click" Margin="2" Padding="8,3"
+                                                            ToolTip="根据模板图中所画的圆2估算边缘阈值，并填入圆2的参数。"/>
+                                                    <Button Content="复制到圆1" Tag="circle2-to-circle1" Click="CopyDimensionCircleMetrologyParameters_Click" Margin="2" Padding="8,3"
+                                                            ToolTip="将圆2的找边设置复制给圆1，已画的圆和标定数据保持原样。"/>
+                                                </StackPanel>
+                                                <ContentControl Tag="circle" Content="{Binding DimensionCircle2MetrologyParameters}"
                                                                 ContentTemplate="{StaticResource MetrologyLineParameterTemplate}"/>
                                             </StackPanel>
                                         </TabItem>

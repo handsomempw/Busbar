@@ -2,6 +2,7 @@ using BusbarCompressionSystem.Model.FaraVision.Tool.QRCode;
 using BusbarCompressionSystem.Model.FaraVision.Tool;
 using BusbarCompressionSystem.Model.FaraVision;
 using BusbarCompressionSystem.Model.Record;
+using BusbarCompressionSystem.Utils;
 using Camera;
 using GalaSoft.MvvmLight;
 using HalconDotNet;
@@ -1222,8 +1223,7 @@ namespace BusbarCompressionSystem.ViewModel
         /// <returns>true 表示失败原因来自测量对象边缘检测，可进入落盘图复测；false 表示保持原失败结果。</returns>
         private bool IsDimensionEdgeDetectFailure(Exception ex)
         {
-            string message = ex?.ToString() ?? string.Empty;
-            return message.Contains("边缘检测失败");
+            return DimensionDetectionFailure.CanRetryFromSavedImage(ex);
         }
 
         /// <summary>

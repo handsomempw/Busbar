@@ -150,17 +150,40 @@ namespace BusbarCompressionSystem.ViewModel
             string remeasureError = SanitizeMeasurementLogText(tool?.DimensionRemeasureError);
 
             IMetrologyLineParameters primaryParameters = tool;
-            string separateLineParameterTrace = string.Empty;
-            if (tool != null &&
-                tool.TestMode == TestModes.尺寸测量 &&
-                tool.MeasureType == DimensionMeasureType.直线到直线)
+            string separateParameterTrace = string.Empty;
+            if (tool != null && tool.TestMode == TestModes.尺寸测量)
             {
-                DimensionLineMetrologyParameters line1Parameters = tool.GetDimensionLineMetrologyParameters(1);
-                DimensionLineMetrologyParameters line2Parameters = tool.GetDimensionLineMetrologyParameters(2);
-                primaryParameters = line1Parameters;
-                separateLineParameterTrace =
-                    $"直线1参数={FormatMetrologyLineParametersForLog(line1Parameters, tool.LastDimensionLine1FitScore, tool.LastDimensionLine1EdgePointCount)}|" +
-                    $"直线2参数={FormatMetrologyLineParametersForLog(line2Parameters, tool.LastDimensionLine2FitScore, tool.LastDimensionLine2EdgePointCount)}|";
+                bool usesLineParameters = tool.MeasureType == DimensionMeasureType.直线到直线 ||
+                                          tool.MeasureType == DimensionMeasureType.直线到圆心;
+                bool usesCircleParameters = tool.MeasureType == DimensionMeasureType.直线到圆心 ||
+                                            tool.MeasureType == DimensionMeasureType.圆心到圆心;
+
+                if (usesLineParameters)
+                {
+                    DimensionLineMetrologyParameters line1Parameters = tool.GetDimensionLineMetrologyParameters(1);
+                    primaryParameters = line1Parameters;
+                    separateParameterTrace +=
+                        $"直线1参数={FormatMetrologyLineParametersForLog(line1Parameters, tool.LastDimensionLine1FitScore, tool.LastDimensionLine1EdgePointCount)}|";
+                    if (tool.MeasureType == DimensionMeasureType.直线到直线)
+                    {
+                        DimensionLineMetrologyParameters line2Parameters = tool.GetDimensionLineMetrologyParameters(2);
+                        separateParameterTrace +=
+                            $"直线2参数={FormatMetrologyLineParametersForLog(line2Parameters, tool.LastDimensionLine2FitScore, tool.LastDimensionLine2EdgePointCount)}|";
+                    }
+                }
+
+                if (usesCircleParameters)
+                {
+                    DimensionCircleMetrologyParameters circle1Parameters = tool.GetDimensionCircleMetrologyParameters(1);
+                    separateParameterTrace +=
+                        $"圆1参数={FormatMetrologyCircleParametersForLog(circle1Parameters, tool.LastDimensionCircle1FitScore, tool.LastDimensionCircle1EdgePointCount)}|";
+                    if (tool.MeasureType == DimensionMeasureType.圆心到圆心)
+                    {
+                        DimensionCircleMetrologyParameters circle2Parameters = tool.GetDimensionCircleMetrologyParameters(2);
+                        separateParameterTrace +=
+                            $"圆2参数={FormatMetrologyCircleParametersForLog(circle2Parameters, tool.LastDimensionCircle2FitScore, tool.LastDimensionCircle2EdgePointCount)}|";
+                    }
+                }
             }
 
             int threshold = primaryParameters?.MetrologyMeasureThreshold ?? 0;
@@ -185,7 +208,7 @@ namespace BusbarCompressionSystem.ViewModel
                 $"边缘选择={select}|" +
                 $"卡尺数量={numMeasures}|" +
                 $"最小得分={minScore:F2}|" +
-                separateLineParameterTrace +
+                separateParameterTrace +
                 $"ROI1={FormatRoiForLog(tool?.MeasureObject1ROI)}|" +
                 $"ROI2={FormatRoiForLog(tool?.MeasureObject2ROI)}|" +
                 $"复测触发={(tool?.DimensionRemeasureAttempted == true ? "是" : "否")}|" +
@@ -226,6 +249,32 @@ namespace BusbarCompressionSystem.ViewModel
                 $"搜索半长:{parameters.MetrologyMeasureLength1}px," +
                 $"沿线半宽:{parameters.MetrologyMeasureLength2}px," +
                 $"拟合分:{fitScore:F2}," +
+                $"边缘点:{edgePointCount}";
+        }
+
+        /// <summary>
+        /// 圆 Metrology 参数的诊断格式化，字段口径与直线侧一致，
+        /// 但搜索长度标签按圆算子的径向/切向语义输出。
+        /// </summary>
+        private static string FormatMetrologyCircleParametersForLog(
+            IMetrologyCircleParameters parameters,
+            double fitScore,
+            int edgePointCount)
+        {
+            if (parameters == null)
+            {
+                return string.Empty;
+            }
+
+            return $"阈值:{parameters.MetrologyMeasureThreshold}," +
+                $"过渡:{parameters.MetrologyMeasureTransition}," +
+                $"选择:{parameters.MetrologyMeasureSelect}," +
+                $"卡尺:{parameters.MetrologyNumMeasures}," +
+                $"Sigma:{parameters.MetrologyMeasureSigma:F1}," +
+                $"最小分:{parameters.MetrologyMinScore:F2}," +
+                $"径向半长:{parameters.MetrologyMeasureLength1}px," +
+                $"切向半宽:{parameters.MetrologyMeasureLength2}px," +
+                $"拟合分:{(double.IsNaN(fitScore) ? "不可用" : fitScore.ToString("F2"))}," +
                 $"边缘点:{edgePointCount}";
         }
 

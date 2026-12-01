@@ -478,7 +478,12 @@ namespace BusbarCompressionSystem.ViewModel
 
             if (tool != null && tool.NormalizeDimensionLineMetrologyParametersForProjectLoad(out string dimensionAdjustmentSummary))
             {
-                writeLog($"[AOI工程加载] Tool{index} 尺寸测量参数已按兼容口径迁移：{dimensionAdjustmentSummary}", true);
+                writeLog($"[AOI工程加载] Tool{index} 尺寸测量直线参数已按兼容口径迁移：{dimensionAdjustmentSummary}", true);
+            }
+
+            if (tool != null && tool.NormalizeDimensionCircleMetrologyParametersForProjectLoad(out string circleAdjustmentSummary))
+            {
+                writeLog($"[AOI工程加载] Tool{index} 尺寸测量圆参数已按兼容口径迁移：{circleAdjustmentSummary}", true);
             }
 
             return tool;
@@ -1121,20 +1126,33 @@ namespace BusbarCompressionSystem.ViewModel
             }
 
             ToolModel persistedTool = td;
-            if (td != null &&
-                td.TestMode == TestModes.尺寸测量 &&
-                td.MeasureType == DimensionMeasureType.直线到直线)
+            bool usesLineParameters = td != null && td.TestMode == TestModes.尺寸测量 &&
+                                      (td.MeasureType == DimensionMeasureType.直线到直线 ||
+                                       td.MeasureType == DimensionMeasureType.直线到圆心);
+            bool usesCircleParameters = td != null && td.TestMode == TestModes.尺寸测量 &&
+                                        (td.MeasureType == DimensionMeasureType.直线到圆心 ||
+                                         td.MeasureType == DimensionMeasureType.圆心到圆心);
+            if (usesLineParameters || usesCircleParameters)
             {
                 td.NormalizeDimensionLineMetrologyParametersForProjectLoad(out _);
+                td.NormalizeDimensionCircleMetrologyParametersForProjectLoad(out _);
                 persistedTool = CloneToolModelSnapshot(td);
                 if (persistedTool == null)
                 {
                     throw new InvalidOperationException($"Tool{index} 尺寸测量参数副本创建失败");
                 }
 
-                // 落盘副本同步直线1到历史共享字段，使旧版本程序回退读取时仍获得有效参数；
+                // 落盘副本只回写主测量对象参数到历史共享字段：共享字段只有一组，
+                // 直线到圆心若同时回写直线与圆会互相覆盖，因此按类型择一，保证旧程序回退口径唯一。
                 // 当前内存工具保留双侧独立配置，参数审计只记录操作者实际编辑的字段。
-                persistedTool.MirrorDimensionLine1ParametersToLegacyFields();
+                if (usesLineParameters)
+                {
+                    persistedTool.MirrorDimensionLine1ParametersToLegacyFields();
+                }
+                else if (usesCircleParameters)
+                {
+                    persistedTool.MirrorDimensionCircle1ParametersToLegacyFields();
+                }
             }
 
             string filename = $"{GetCurrentProjectDirectory()}\\Tool{index}.xml";
@@ -2133,6 +2151,10 @@ namespace BusbarCompressionSystem.ViewModel
             t.DimensionLineMetrologyParameterVersion = tool.DimensionLineMetrologyParameterVersion;
             t.DimensionLine1MetrologyParameters = DimensionLineMetrologyParameters.FromSharedParameters(tool.DimensionLine1MetrologyParameters);
             t.DimensionLine2MetrologyParameters = DimensionLineMetrologyParameters.FromSharedParameters(tool.DimensionLine2MetrologyParameters);
+            // 圆参数与直线参数同构复制，避免复制已调好的圆心类工具后退回默认值。
+            t.DimensionCircleMetrologyParameterVersion = tool.DimensionCircleMetrologyParameterVersion;
+            t.DimensionCircle1MetrologyParameters = DimensionCircleMetrologyParameters.FromSharedParameters(tool.DimensionCircle1MetrologyParameters);
+            t.DimensionCircle2MetrologyParameters = DimensionCircleMetrologyParameters.FromSharedParameters(tool.DimensionCircle2MetrologyParameters);
             t.DimensionK = tool.DimensionK;
             t.CalibrationRealSize = tool.CalibrationRealSize;
             t.CalibrationPixelSize = tool.CalibrationPixelSize;
@@ -2648,7 +2670,8 @@ namespace BusbarCompressionSystem.ViewModel
 
                 // 正常测量模式：先将像素距离转换为原始毫米值，再统一叠加工具级固定补偿。
                 double rawMeasureValue = -1;
-                if (result > 0 && tool.DimensionK > 0)
+                // result 为 -1 表示找边失败；0 是有效距离（两对象重合），允许参与换算。
+                if (result >= 0 && tool.DimensionK > 0)
                 {
                     // DimensionK 的单位是 um/pixel，需要转换为 mm/pixel。
                     rawMeasureValue = result * tool.DimensionK / 1000.0;
@@ -2826,9 +2849,18 @@ namespace BusbarCompressionSystem.ViewModel
 
                     // 绘制测量距离线（红色虚线）- 连接两条线段的最近点
                     hwindow.SetColor("red");
+                    hwindow.SetLineWidth(2);
                     hwindow.SetLineStyle(new HTuple(new int[] { 10, 5 })); // 虚线样式
                     hwindow.DispLine(distanceResult.Row1, distanceResult.Col1, distanceResult.Row2, distanceResult.Col2);
                     hwindow.SetLineStyle(new HTuple()); // 恢复实线
+
+                    // 距离数值属于核心结果，不随调试开关隐藏。
+                    hwindow.SetColor("white");
+                    hwindow.DispText($"线间距 {distanceResult.Distance:F2}px",
+                        "image",
+                        (distanceResult.Row1 + distanceResult.Row2) / 2.0 - 16,
+                        (distanceResult.Col1 + distanceResult.Col2) / 2.0 + 6,
+                        "white", "box", "false");
 
                     // 如果启用调试信息，绘制边缘点、卡尺框和最近点标记
                     if (tool.ShowMetrologyDebugInfo)
@@ -2860,9 +2892,9 @@ namespace BusbarCompressionSystem.ViewModel
                         hwindow.DispCircle(distanceResult.Row1, distanceResult.Col1, 8);
                         hwindow.DispCircle(distanceResult.Row2, distanceResult.Col2, 8);
 
-                        // 显示距离验证信息（白色文字）
+                        // 显示分支与延长系数（距离值已在核心图层显示）
                         hwindow.SetColor("white");
-                        string debugInfo = $"分支: {distanceResult.Branch}\nRatio: {lineDistanceExtendRatio:F1}\nDistance: {distanceResult.Distance:F2}px";
+                        string debugInfo = $"分支: {distanceResult.Branch}\nRatio: {lineDistanceExtendRatio:F1}";
                         hwindow.DispText(debugInfo, "image", distanceResult.Row1 - 30, distanceResult.Col1, "white", "box", "false");
                     }
                 }
@@ -2892,6 +2924,14 @@ namespace BusbarCompressionSystem.ViewModel
                 ROI roi1 = measureObject1Roi ?? tool.MeasureObject1ROI;
                 ROI roi2 = measureObject2Roi ?? tool.MeasureObject2ROI;
 
+                DimensionLineMetrologyParameters line1Parameters = tool.GetDimensionLineMetrologyParameters(1);
+                DimensionCircleMetrologyParameters circle1Parameters = tool.GetDimensionCircleMetrologyParameters(1);
+
+                tool.LastDimensionLine1FitScore = 0;
+                tool.LastDimensionLine1EdgePointCount = 0;
+                tool.LastDimensionCircle1FitScore = double.NaN;
+                tool.LastDimensionCircle1EdgePointCount = 0;
+
                 // 验证ROI有效性（支持矩形、线段和圆形ROI）
                 if (!IsROIValid(roi1))
                 {
@@ -2902,25 +2942,33 @@ namespace BusbarCompressionSystem.ViewModel
                     throw new Exception("测量对象2（圆）ROI无效：ROI区域太小或未正确绘制");
                 }
 
-                // 1. 使用Metrology检测直线
+                // 1. 使用Metrology检测直线（直线侧参数与直线到直线统一取直线1）
                 double lineRowBegin, lineColBegin, lineRowEnd, lineColEnd;
                 HTuple lineEdgeRows, lineEdgeCols;
-                if (!DetectEdgeWithMetrology(image, tool, roi1,
+                double lineFitScore;
+                if (!DetectEdgeWithMetrology(image, line1Parameters, roi1,
                     out lineRowBegin, out lineColBegin, out lineRowEnd, out lineColEnd,
-                    out lineEdgeRows, out lineEdgeCols, out _))
+                    out lineEdgeRows, out lineEdgeCols, out lineFitScore))
                 {
-                    throw new Exception("直线检测失败：请检查ROI位置、Metrology参数设置");
+                    throw new Exception("直线检测失败：请检查ROI位置、直线1运行参数设置");
                 }
+                tool.LastDimensionLine1FitScore = lineFitScore;
+                tool.LastDimensionLine1EdgePointCount = lineEdgeRows?.Length ?? 0;
 
-                // 2. 使用Metrology检测圆心
+                // 2. 使用Metrology检测圆心（圆侧参数取圆1）
                 double centerRow, centerCol, radiusValue;
                 HTuple circleEdgeRows, circleEdgeCols;
-                if (!DetectCircleWithMetrology(image, tool, roi2,
+                double circleFitScore;
+                if (!DetectCircleWithMetrology(image, circle1Parameters, roi2,
                     out centerRow, out centerCol, out radiusValue,
-                    out circleEdgeRows, out circleEdgeCols))
+                    out circleEdgeRows, out circleEdgeCols, out circleFitScore, out string circleFailReason, out bool circleCanRetry))
                 {
-                    throw new Exception("圆心检测失败：请检查ROI位置、Metrology参数设置");
+                    throw new DimensionCircleDetectionException("圆心检测失败：" + (string.IsNullOrEmpty(circleFailReason)
+                        ? "请检查ROI位置、圆1运行参数设置"
+                        : circleFailReason), circleCanRetry);
                 }
+                tool.LastDimensionCircle1FitScore = circleFitScore;
+                tool.LastDimensionCircle1EdgePointCount = circleEdgeRows?.Length ?? 0;
 
                 // 3. 计算圆心到直线的距离
                 // 使用HALCON的DistancePl算子（点到直线的距离）
@@ -2951,9 +2999,16 @@ namespace BusbarCompressionSystem.ViewModel
 
                     // 绘制测量距离线（红色虚线）- 从圆心到垂足
                     hwindow.SetColor("red");
+                    hwindow.SetLineWidth(2);
                     hwindow.SetLineStyle(new HTuple(new int[] { 10, 5 })); // 虚线样式
                     hwindow.DispLine(centerRow, centerCol, projRow.D, projCol.D);
                     hwindow.SetLineStyle(new HTuple()); // 恢复实线
+
+                    // 距离数值与端点标签属于核心结果，不随调试开关隐藏；标在距离线中点避免遮挡圆。
+                    hwindow.SetColor("white");
+                    double midRow = (centerRow + projRow.D) / 2.0;
+                    double midCol = (centerCol + projCol.D) / 2.0;
+                    hwindow.DispText($"圆心→直线 {distance.D:F2}px", "image", midRow - 16, midCol + 6, "white", "box", "false");
 
                     // 如果启用调试信息，绘制边缘点和标记
                     if (tool.ShowMetrologyDebugInfo)
@@ -2977,7 +3032,7 @@ namespace BusbarCompressionSystem.ViewModel
                         }
 
                         // 直线 ROI 侧橙色卡尺框
-                        DrawMetrologyCaliperFramesOnRoi(hwindow, tool, roi1);
+                        DrawMetrologyCaliperFramesOnRoi(hwindow, line1Parameters, roi1);
 
                         // 绘制圆心标记（橙色圆圈）
                         hwindow.SetColor("orange");
@@ -2986,11 +3041,6 @@ namespace BusbarCompressionSystem.ViewModel
 
                         // 绘制垂足标记（橙色圆圈）
                         hwindow.DispCircle(projRow.D, projCol.D, 8);
-
-                        // 显示距离数值（白色文字）
-                        hwindow.SetColor("white");
-                        string debugInfo = $"Distance: {distance.D:F2}px";
-                        hwindow.DispText(debugInfo, "image", centerRow - 30, centerCol, "white", "box", "false");
                     }
                 }
 
@@ -3014,6 +3064,14 @@ namespace BusbarCompressionSystem.ViewModel
                 ROI roi1 = measureObject1Roi ?? tool.MeasureObject1ROI;
                 ROI roi2 = measureObject2Roi ?? tool.MeasureObject2ROI;
 
+                DimensionCircleMetrologyParameters circle1Parameters = tool.GetDimensionCircleMetrologyParameters(1);
+                DimensionCircleMetrologyParameters circle2Parameters = tool.GetDimensionCircleMetrologyParameters(2);
+
+                tool.LastDimensionCircle1FitScore = double.NaN;
+                tool.LastDimensionCircle2FitScore = double.NaN;
+                tool.LastDimensionCircle1EdgePointCount = 0;
+                tool.LastDimensionCircle2EdgePointCount = 0;
+
                 // 验证ROI有效性（支持矩形、线段和圆形ROI）
                 if (!IsROIValid(roi1))
                 {
@@ -3027,22 +3085,32 @@ namespace BusbarCompressionSystem.ViewModel
                 // 1. 使用Metrology检测第一个圆心
                 double center1Row, center1Col, radius1;
                 HTuple edge1Rows, edge1Cols;
-                if (!DetectCircleWithMetrology(image, tool, roi1,
+                double circle1FitScore;
+                if (!DetectCircleWithMetrology(image, circle1Parameters, roi1,
                     out center1Row, out center1Col, out radius1,
-                    out edge1Rows, out edge1Cols))
+                    out edge1Rows, out edge1Cols, out circle1FitScore, out string circle1FailReason, out bool circle1CanRetry))
                 {
-                    throw new Exception("第一个圆心检测失败：请检查ROI位置、Metrology参数设置");
+                    throw new DimensionCircleDetectionException("第一个圆心检测失败：" + (string.IsNullOrEmpty(circle1FailReason)
+                        ? "请检查ROI位置、圆1运行参数设置"
+                        : circle1FailReason), circle1CanRetry);
                 }
+                tool.LastDimensionCircle1FitScore = circle1FitScore;
+                tool.LastDimensionCircle1EdgePointCount = edge1Rows?.Length ?? 0;
 
                 // 2. 使用Metrology检测第二个圆心
                 double center2Row, center2Col, radius2;
                 HTuple edge2Rows, edge2Cols;
-                if (!DetectCircleWithMetrology(image, tool, roi2,
+                double circle2FitScore;
+                if (!DetectCircleWithMetrology(image, circle2Parameters, roi2,
                     out center2Row, out center2Col, out radius2,
-                    out edge2Rows, out edge2Cols))
+                    out edge2Rows, out edge2Cols, out circle2FitScore, out string circle2FailReason, out bool circle2CanRetry))
                 {
-                    throw new Exception("第二个圆心检测失败：请检查ROI位置、Metrology参数设置");
+                    throw new DimensionCircleDetectionException("第二个圆心检测失败：" + (string.IsNullOrEmpty(circle2FailReason)
+                        ? "请检查ROI位置、圆2运行参数设置"
+                        : circle2FailReason), circle2CanRetry);
                 }
+                tool.LastDimensionCircle2FitScore = circle2FitScore;
+                tool.LastDimensionCircle2EdgePointCount = edge2Rows?.Length ?? 0;
 
                 // 3. 计算两圆心间距离
                 HTuple distance;
@@ -3062,9 +3130,16 @@ namespace BusbarCompressionSystem.ViewModel
 
                     // 绘制圆心连线（红色虚线）
                     hwindow.SetColor("red");
+                    hwindow.SetLineWidth(2);
                     hwindow.SetLineStyle(new HTuple(new int[] { 10, 5 })); // 虚线样式
                     hwindow.DispLine(center1Row, center1Col, center2Row, center2Col);
                     hwindow.SetLineStyle(new HTuple()); // 恢复实线
+
+                    // 距离数值与端点标签属于核心结果，不随调试开关隐藏。
+                    hwindow.SetColor("white");
+                    double resultMidRow = (center1Row + center2Row) / 2.0;
+                    double resultMidCol = (center1Col + center2Col) / 2.0;
+                    hwindow.DispText($"圆心间距 {distance.D:F2}px", "image", resultMidRow - 16, resultMidCol + 6, "white", "box", "false");
 
                     // 如果启用调试信息，绘制边缘点和标记
                     if (tool.ShowMetrologyDebugInfo)
@@ -3092,13 +3167,6 @@ namespace BusbarCompressionSystem.ViewModel
                         hwindow.SetLineWidth(2);
                         hwindow.DispCircle(center1Row, center1Col, 8);
                         hwindow.DispCircle(center2Row, center2Col, 8);
-
-                        // 显示距离数值（白色文字）
-                        hwindow.SetColor("white");
-                        double midRow = (center1Row + center2Row) / 2.0;
-                        double midCol = (center1Col + center2Col) / 2.0;
-                        string distanceInfo = $"距离: {distance.D:F2}px";
-                        hwindow.DispText(distanceInfo, "image", midRow - 20, midCol, "white", "box", "false");
                     }
                 }
 
@@ -3954,32 +4022,46 @@ namespace BusbarCompressionSystem.ViewModel
         }
 
         /// <summary>
-        /// 使用HALCON Metrology模型检测圆心
+        /// 使用 HALCON Metrology 模型按指定圆参数检测圆心与半径。
+        /// 圆参数由调用方按测量对象注入，预览与正式测量共用同一配置口径。
         /// </summary>
-        /// <param name="image">输入图像</param>
-        /// <param name="tool">工具模型（包含Metrology参数）</param>
-        /// <param name="roi">圆ROI（矩形框，自动计算圆心和半径）</param>
-        /// <param name="centerRow">输出：拟合圆心Row坐标</param>
-        /// <param name="centerCol">输出：拟合圆心Col坐标</param>
-        /// <param name="radius">输出：拟合圆半径</param>
-        /// <param name="edgeRows">输出：检测到的边缘点Row坐标数组</param>
-        /// <param name="edgeCols">输出：检测到的边缘点Col坐标数组</param>
-        /// <returns>是否检测成功</returns>
+        /// <param name="image">输入图像。</param>
+        /// <param name="parameters">当前圆对应的运行参数，控制卡尺几何、边缘选择和拟合门槛。</param>
+        /// <param name="roi">圆 ROI；Circle 类型使用圆心与半径，其余类型按矩形外接框换算初始值。</param>
+        /// <param name="centerRow">拟合圆心 Row 坐标。</param>
+        /// <param name="centerCol">拟合圆心 Column 坐标。</param>
+        /// <param name="radius">拟合半径。</param>
+        /// <param name="edgeRows">有效边缘点 Row 坐标集合。</param>
+        /// <param name="edgeCols">有效边缘点 Column 坐标集合。</param>
+        /// <param name="fitScore">Metrology 拟合分数；检测失败或分数读取不可用时为 NaN。</param>
+        /// <param name="failReason">失败原因说明；供测量入口向操作者给出精确提示。</param>
+        /// <param name="canRetryFromSavedImage">检测正常执行但未找到有效圆时为 true；参数和算子异常时为 false。</param>
+        /// <returns>true 表示获得有效圆拟合结果。</returns>
         private bool DetectCircleWithMetrology(
-            HObject image, ToolModel tool, ROI roi,
+            HObject image, IMetrologyCircleParameters parameters, ROI roi,
             out double centerRow, out double centerCol, out double radius,
-            out HTuple edgeRows, out HTuple edgeCols)
+            out HTuple edgeRows, out HTuple edgeCols, out double fitScore,
+            out string failReason, out bool canRetryFromSavedImage)
         {
             // 初始化输出参数
             centerRow = centerCol = radius = 0;
             edgeRows = new HTuple();
             edgeCols = new HTuple();
+            fitScore = double.NaN;
+            failReason = string.Empty;
+            canRetryFromSavedImage = false;
 
             HTuple metrologyHandle = null;
             HTuple width = null, height = null;
 
             try
             {
+                if (parameters == null || roi == null)
+                {
+                    failReason = "圆参数或圆ROI为空";
+                    return false;
+                }
+
                 // 1. 获取图像尺寸
                 HOperatorSet.GetImageSize(image, out width, out height);
 
@@ -3989,10 +4071,10 @@ namespace BusbarCompressionSystem.ViewModel
 
                 // 3. 计算圆的初始参数
                 double initCenterRow, initCenterCol, initRadius;
-                
+
                 if (roi.Type == ROIType.Circle && roi.CircleRadius > 0)
                 {
-                    // 使用圆形ROI参数（新模式：点击圆心 + 拖动半径）
+                    // 使用圆形ROI参数（点击圆心 + 拖动半径）
                     initCenterRow = roi.CircleCenterRow;
                     initCenterCol = roi.CircleCenterCol;
                     initRadius = roi.CircleRadius;
@@ -4000,65 +4082,67 @@ namespace BusbarCompressionSystem.ViewModel
                 else
                 {
                     // 从矩形ROI自动计算（兼容旧模式）
-                    // 圆心：ROI矩形的中心点
                     initCenterRow = (roi.Row1 + roi.Row2) / 2.0;
                     initCenterCol = (roi.Col1 + roi.Col2) / 2.0;
-                    // 初始半径：ROI矩形宽高的较小值的一半
                     initRadius = Math.Min(
                         Math.Abs(roi.Row2 - roi.Row1),
                         Math.Abs(roi.Col2 - roi.Col1)
                     ) / 2.0;
                 }
-                
-                // 3.1 参数验证：确保半径 > Tolerance，避免搜索范围出现负值
-                if (initRadius <= tool.MetrologyTolerance)
+
+                // 3.1 参数验证：HALCON 要求卡尺径向半长度小于圆半径，否则搜索区域跨越圆心。
+                if (initRadius <= parameters.MetrologyMeasureLength1)
                 {
-                    string errorMsg = $"圆形ROI半径 ({initRadius:F1}px) 必须大于Metrology搜索范围 ({tool.MetrologyTolerance}px)\n" +
-                                     $"建议：\n" +
-                                     $"1. 绘制更大的圆形ROI（半径 > {tool.MetrologyTolerance}px）\n" +
-                                     $"2. 或在设置中减小'Metrology搜索范围'参数（当前{tool.MetrologyTolerance}px）";
-                    System.Diagnostics.Debug.WriteLine($"[圆检测失败] {errorMsg}");
-                    throw new Exception(errorMsg);
+                    failReason = $"圆形ROI半径 ({initRadius:F1}px) 必须大于径向搜索半长度 ({parameters.MetrologyMeasureLength1}px)：" +
+                                 $"请画更大的圆或减小圆参数中的径向搜索半长度";
+                    System.Diagnostics.Debug.WriteLine($"[圆检测失败] {failReason}");
+                    return false;
                 }
 
                 // 4. 添加圆对象到Metrology模型
-                // 参考官方示例apply_metrology_model.cs第846行
+                // HALCON 签名：(Handle, Row, Column, Radius, MeasureLength1, MeasureLength2, MeasureSigma, MeasureThreshold, GenParamName, GenParamValue, Index)
                 HTuple circleIndex;
                 HOperatorSet.AddMetrologyObjectCircleMeasure(
                     metrologyHandle,
-                    initCenterRow,                    // 圆心初始Row坐标
-                    initCenterCol,                    // 圆心初始Column坐标
-                    initRadius,                       // 初始半径
-                    tool.MetrologyTolerance,          // 半径容差（搜索范围）
-                    tool.MetrologyNumMeasures,        // 卡尺数量（沿圆周分布）
-                    tool.MetrologyMeasureLength1,     // 卡尺长度（径向搜索长度）
-                    tool.MetrologyMeasureSigma,       // 高斯平滑参数
-                    new HTuple(),                     // GenParamName（空）
-                    new HTuple(),                     // GenParamValue（空）
-                    out circleIndex                   // 输出圆对象索引
+                    initCenterRow,                       // 圆心初始Row坐标
+                    initCenterCol,                       // 圆心初始Column坐标
+                    initRadius,                          // 初始半径
+                    parameters.MetrologyMeasureLength1,  // 径向搜索半长度
+                    parameters.MetrologyMeasureLength2,  // 切向覆盖半宽度
+                    parameters.MetrologyMeasureSigma,    // 高斯平滑
+                    parameters.MetrologyMeasureThreshold,// 边缘梯度阈值
+                    new HTuple(),                        // GenParamName（空）
+                    new HTuple(),                        // GenParamValue（空）
+                    out circleIndex                      // 输出圆对象索引
                 );
 
-                // 5. 设置Metrology对象参数
-                // 参考官方示例apply_metrology_model.cs第852-863行
+                // 5. 设置Metrology对象参数，与直线检测保持一致的调参口径
                 HOperatorSet.SetMetrologyObjectParam(
                     metrologyHandle, circleIndex,
-                    "measure_transition", tool.MetrologyMeasureTransition);  // 边缘极性
+                    "measure_transition", parameters.MetrologyMeasureTransition);
                 HOperatorSet.SetMetrologyObjectParam(
                     metrologyHandle, circleIndex,
-                    "measure_threshold", tool.MetrologyMeasureThreshold);    // 边缘阈值
+                    "num_measures", parameters.MetrologyNumMeasures);
                 HOperatorSet.SetMetrologyObjectParam(
                     metrologyHandle, circleIndex,
-                    "min_score", tool.MetrologyMinScore);                    // 最小分数
+                    "measure_sigma", parameters.MetrologyMeasureSigma);
                 HOperatorSet.SetMetrologyObjectParam(
                     metrologyHandle, circleIndex,
-                    "num_instances", 1);                                     // 只检测一个圆实例
+                    "measure_threshold", parameters.MetrologyMeasureThreshold);
+                HOperatorSet.SetMetrologyObjectParam(
+                    metrologyHandle, circleIndex,
+                    "measure_select", parameters.MetrologyMeasureSelect);
+                HOperatorSet.SetMetrologyObjectParam(
+                    metrologyHandle, circleIndex,
+                    "min_score", parameters.MetrologyMinScore);
+                HOperatorSet.SetMetrologyObjectParam(
+                    metrologyHandle, circleIndex,
+                    "num_instances", 1);                 // 只检测一个圆实例
 
                 // 6. 执行测量
-                // 参考官方示例apply_metrology_model.cs第867行
                 HOperatorSet.ApplyMetrologyModel(image, metrologyHandle);
 
                 // 7. 获取拟合结果（圆参数）
-                // 参考官方示例apply_metrology_model.cs第912行
                 HTuple circleParameter;
                 HOperatorSet.GetMetrologyObjectResult(
                     metrologyHandle,
@@ -4072,16 +4156,36 @@ namespace BusbarCompressionSystem.ViewModel
                 // 检查是否获取到有效结果
                 if (circleParameter == null || circleParameter.Length < 3)
                 {
+                    canRetryFromSavedImage = true;
                     return false;
                 }
 
                 // 8. 解析圆参数 [CenterRow, CenterColumn, Radius]
-                // 参考官方示例apply_metrology_model.cs第921-938行
                 centerRow = circleParameter[0].D;
                 centerCol = circleParameter[1].D;
                 radius = circleParameter[2].D;
 
-                // 9. 获取边缘点坐标（用于可视化）
+                // 9. 读取拟合分数
+                try
+                {
+                    HTuple scoreTuple;
+                    HOperatorSet.GetMetrologyObjectResult(
+                        metrologyHandle, circleIndex, "all", "result_type", "score", out scoreTuple);
+                    if (scoreTuple != null && scoreTuple.Length > 0)
+                    {
+                        fitScore = scoreTuple[0].D;
+                    }
+                    else
+                    {
+                        System.Diagnostics.Debug.WriteLine("圆 Metrology 拟合分数不可用：算子返回空结果");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"圆 Metrology 拟合分数读取失败: {ex.Message}");
+                }
+
+                // 10. 获取边缘点坐标（用于可视化）
                 HObject contours;
                 HOperatorSet.GetMetrologyObjectMeasures(
                     out contours,
@@ -4097,6 +4201,7 @@ namespace BusbarCompressionSystem.ViewModel
             }
             catch (Exception ex)
             {
+                failReason = ex.Message;
                 System.Diagnostics.Debug.WriteLine($"DetectCircleWithMetrology错误: {ex.Message}");
                 return false;
             }
@@ -4601,6 +4706,7 @@ namespace BusbarCompressionSystem.ViewModel
         /// <param name="hwindow">主界面 AOI 结果窗口，接收拟合线、边缘点和卡尺框。</param>
         /// <param name="color">ROI 预览颜色名称；找边结果继续使用统一的青色与绿色诊断配色。</param>
         /// <param name="lineParameters">直线 ROI 对应的运行参数；为空时使用 ToolModel 共享参数。</param>
+        /// <param name="circleParameters">圆 ROI 对应的运行参数；为空时使用 ToolModel 共享参数。</param>
         /// <returns>true 表示 ROI 获得有效预览结果；false 表示 ROI、图像或找边结果无效。</returns>
         public bool PreviewEdgesForROI(
             HObject image,
@@ -4608,11 +4714,13 @@ namespace BusbarCompressionSystem.ViewModel
             ROI roi,
             HWindow hwindow,
             string color = "green",
-            IMetrologyLineParameters lineParameters = null)
+            IMetrologyLineParameters lineParameters = null,
+            IMetrologyCircleParameters circleParameters = null)
         {
             try
             {
                 IMetrologyLineParameters effectiveLineParameters = lineParameters ?? tool;
+                IMetrologyCircleParameters effectiveCircleParameters = circleParameters ?? tool;
 
                 // 验证ROI有效性（支持圆形、线段、矩形）
                 if (!IsROIValid(roi))
@@ -4645,13 +4753,13 @@ namespace BusbarCompressionSystem.ViewModel
                         else
                         {
                             // 圆相关：使用Metrology圆预览
-                            return PreviewCircleEdgesWithMetrology(image, tool, roi, hwindow, color);
+                            return PreviewCircleEdgesWithMetrology(image, tool, effectiveCircleParameters, roi, hwindow, color);
                         }
                     }
                     else if (tool.MeasureType == DimensionMeasureType.圆心到圆心)
                     {
                         // 圆心到圆心测量：使用Metrology圆预览
-                        return PreviewCircleEdgesWithMetrology(image, tool, roi, hwindow, color);
+                        return PreviewCircleEdgesWithMetrology(image, tool, effectiveCircleParameters, roi, hwindow, color);
                     }
                 }
 
@@ -4668,16 +4776,16 @@ namespace BusbarCompressionSystem.ViewModel
         /// <summary>
         /// 使用Metrology模型预览圆形边缘（完整调试信息）
         /// </summary>
-        private bool PreviewCircleEdgesWithMetrology(HObject image, ToolModel tool, ROI roi, HWindow hwindow, string color)
+        private bool PreviewCircleEdgesWithMetrology(HObject image, ToolModel tool, IMetrologyCircleParameters parameters, ROI roi, HWindow hwindow, string color)
         {
             try
             {
-                // 使用Metrology检测圆
+                // 使用Metrology检测圆，参数由调用方按测量对象注入
                 double centerRow, centerCol, radiusValue;
                 HTuple edgeRows, edgeCols;
-                if (!DetectCircleWithMetrology(image, tool, roi,
+                if (!DetectCircleWithMetrology(image, parameters ?? tool, roi,
                     out centerRow, out centerCol, out radiusValue,
-                    out edgeRows, out edgeCols))
+                    out edgeRows, out edgeCols, out _, out _, out _))
                 {
                     return false;
                 }
@@ -4736,24 +4844,28 @@ namespace BusbarCompressionSystem.ViewModel
                     hwindow.DispLine(centerRow - 15, centerCol, centerRow + 15, centerCol);
                     hwindow.DispLine(centerRow, centerCol - 15, centerRow, centerCol + 15);
 
-                    // 绘制径向卡尺方向示意（黄色）
-                    // 在圆周上均匀分布的几个位置绘制径向线，表示卡尺位置
+                    // 绘制径向卡尺方向示意（淡黄细线）
+                    // 卡尺数量与径向半长取自本圆实际参数，避免双侧配置不同却画出相同示意；
+                    // 角度与圆阈值采样保持一致：Row 对应 Sin、Col 对应 Cos，保证示意线沿半径方向。
                     hwindow.SetColor("yellow");
                     hwindow.SetLineWidth(1);
-                    int numIndicators = Math.Min(tool.MetrologyNumMeasures, 8); // 最多显示8个方向
+                    int numIndicators = Math.Min(parameters.MetrologyNumMeasures, 8); // 最多显示8个方向
+                    double radialHalfLength = parameters.MetrologyMeasureLength1;
                     for (int i = 0; i < numIndicators; i++)
                     {
                         double angle = (2.0 * Math.PI * i) / numIndicators;
-                        double innerRow = centerRow + (radiusValue - tool.MetrologyMeasureLength1) * Math.Cos(angle);
-                        double innerCol = centerCol + (radiusValue - tool.MetrologyMeasureLength1) * Math.Sin(angle);
-                        double outerRow = centerRow + (radiusValue + tool.MetrologyMeasureLength1) * Math.Cos(angle);
-                        double outerCol = centerCol + (radiusValue + tool.MetrologyMeasureLength1) * Math.Sin(angle);
+                        double sinAngle = Math.Sin(angle);
+                        double cosAngle = Math.Cos(angle);
+                        double innerRow = centerRow + (radiusValue - radialHalfLength) * sinAngle;
+                        double innerCol = centerCol + (radiusValue - radialHalfLength) * cosAngle;
+                        double outerRow = centerRow + (radiusValue + radialHalfLength) * sinAngle;
+                        double outerCol = centerCol + (radiusValue + radialHalfLength) * cosAngle;
                         hwindow.DispLine(innerRow, innerCol, outerRow, outerCol);
                     }
 
                     // 显示圆参数信息（白色文字）
                     hwindow.SetColor("white");
-                    string circleInfo = $"圆心: ({centerRow:F1}, {centerCol:F1})\n半径: {radiusValue:F2}px";
+                    string circleInfo = $"圆心: ({centerRow:F1}, {centerCol:F1})\n半径: {radiusValue:F2}px\n卡尺: {parameters.MetrologyNumMeasures} 阈值: {parameters.MetrologyMeasureThreshold}";
                     hwindow.DispText(circleInfo, "image", centerRow - radiusValue - 40, centerCol - 50, "white", "box", "false");
                 }
 
@@ -4960,10 +5072,24 @@ namespace BusbarCompressionSystem.ViewModel
 
                 IMetrologyLineParameters object1LineParameters = tool;
                 IMetrologyLineParameters object2LineParameters = tool;
-                if (tool.MeasureType == DimensionMeasureType.直线到直线)
+                if (tool.MeasureType == DimensionMeasureType.直线到直线 ||
+                    tool.MeasureType == DimensionMeasureType.直线到圆心)
                 {
                     object1LineParameters = tool.GetDimensionLineMetrologyParameters(1);
                     object2LineParameters = tool.GetDimensionLineMetrologyParameters(2);
+                }
+
+                IMetrologyCircleParameters object1CircleParameters = tool;
+                IMetrologyCircleParameters object2CircleParameters = tool;
+                if (tool.MeasureType == DimensionMeasureType.直线到圆心)
+                {
+                    // 直线到圆心只有一个圆且位于测量对象2；预览与正式测量都必须用圆1参数。
+                    object2CircleParameters = tool.GetDimensionCircleMetrologyParameters(1);
+                }
+                else if (tool.MeasureType == DimensionMeasureType.圆心到圆心)
+                {
+                    object1CircleParameters = tool.GetDimensionCircleMetrologyParameters(1);
+                    object2CircleParameters = tool.GetDimensionCircleMetrologyParameters(2);
                 }
 
                 // 绘制测量对象1的ROI（绿色）
@@ -4986,7 +5112,7 @@ namespace BusbarCompressionSystem.ViewModel
                     }
 
                     // 预览测量对象1的边缘
-                    PreviewEdgesForROI(image, tool, tool.MeasureObject1ROI, hwindow, "lime", object1LineParameters);
+                    PreviewEdgesForROI(image, tool, tool.MeasureObject1ROI, hwindow, "lime", object1LineParameters, object1CircleParameters);
                 }
 
                 // 绘制测量对象2的ROI（黄色）
@@ -5009,7 +5135,7 @@ namespace BusbarCompressionSystem.ViewModel
                     }
 
                     // 预览测量对象2的边缘
-                    PreviewEdgesForROI(image, tool, tool.MeasureObject2ROI, hwindow, "yellow", object2LineParameters);
+                    PreviewEdgesForROI(image, tool, tool.MeasureObject2ROI, hwindow, "yellow", object2LineParameters, object2CircleParameters);
                 }
 
                 // - 如需恢复WPF同步显示，取消下方注释：
