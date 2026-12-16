@@ -367,6 +367,10 @@ FodyWeavers.xsd
 /.cunzhi-memory
 /doc
 *.md
+!/tests/README.md
+!/tests/AGENTS.md
+!/tests/NG-operations.md
+!/tests/logging-backlog.md
 /.cursor
 /测试照片
 /.vscode
