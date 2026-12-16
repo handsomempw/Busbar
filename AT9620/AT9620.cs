@@ -50,6 +50,13 @@ namespace AT9620
         public Action<string> CommunicationLog { get; set; }
 
         /// <summary>
+        /// 本轮测试绑定的产品 SN，仅用于「结束态确认」警告日志（客户要求日志里带 SN）。
+        /// 由上位机在每次测试前注入，与 <see cref="DiagnosticLog"/> 同生命周期；不参与仪器通信。
+        /// </summary>
+        [XmlIgnore]
+        public string DiagnosticSn { get; set; } = string.Empty;
+
+        /// <summary>
         /// Fetch 指令单次 Socket 接收超时（毫秒）。
         /// 该值来自耐压仪独立配置文件，用于单次接收与轮询等待；默认值 200 保持现有现场节拍。
         /// </summary>
@@ -121,6 +128,17 @@ namespace AT9620
         /// 未达次数前继续轮询，过程态与已知结束态仍立即采信。
         /// </summary>
         public const int UnknownStatusConfirmCount = 3;
+
+        /// <summary>
+        /// 已知结束态的回读确认窗口长度（含首次收到的那一次）。
+        /// 语义（客户第 3 轮决策 1）：
+        ///   · 窗口内 N 次状态字段全一致 → 采信；
+        ///   · 窗口内出现不同的<b>已知结束态</b> → 判通信异常（结果矛盾）；
+        ///   · 窗口内<b>取不到确认包</b>（超时/空包/无法识别） → 采信首次结果 + 警告日志，<b>不判通信异常</b>。
+        /// 方向与 <see cref="UnknownStatusConfirmCount"/> 相反：前者确认"好"，后者确认"坏"，
+        /// 两者必须使用独立计数器（unknownStatusStreak 在采样失败时会被清零，本窗口的计数必须保留）。
+        /// </summary>
+        public const int TerminalStatusConfirmCount = 3;
 
         /// <summary>
         /// AT9620 测试过程中的阶段状态白名单。
@@ -841,12 +859,51 @@ namespace AT9620
                 }
             }
 
+            // 结束态确认窗口状态（与 unknownStatusStreak 完全独立，客户 v3 明确要求不可共用）。
+            // 规则：3 次状态字段一致 → 采信；出现不同的已知结束态 → 判通信异常；缺包 → 采信首次 + 告警。
+            string pendingTerminalStatus = null;
+            int terminalConfirmStreak = 0;
+            // 仅用于日志的"实际回读次数"计数（含首次读到结束态的那一次），不参与任何判定。
+            // 现场若反馈"确认窗口拉得太长"，用这个数判断是仪器过程态拖时间还是回包缺失。
+            int terminalConfirmAttempts = 0;
+
+            // 按既有结束态完成本次测试（PASS=成功，其余=仪器判定 NG）
+            void FinishWithTerminalStatus(string status, string confirmNote)
+            {
+                r.TerminalStatus = status;
+                hasTrustedTerminalStatus = true;          // 采信后 DCStableMaxVoltage 才有意义
+                if (string.Equals(status, "PASS", StringComparison.OrdinalIgnoreCase))
+                {
+                    r.Success = true;
+                    Diag($"【结束】仪器返回结束状态 PASS（{confirmNote}，实际回读次数={terminalConfirmAttempts}）");
+                }
+                else
+                {
+                    r.Error = status;
+                    Diag($"【结束】仪器返回结束状态：{status}（{confirmNote}，实际回读次数={terminalConfirmAttempts}）");
+                }
+                TryDiagLastSample();
+            }
+
+            // 结束态确认缺包：采信首次结果 + 显式警告日志（不判通信异常）。
+            // 客户原话：「仪器出完结束态后，万一不会继续响应 Fetch，不回复但是只有一次结果也让他通过，但是要日志提醒」。
+            void FinishByCarryForward(string missReason)
+            {
+                Diag($"[耐压结束态确认] SN={DiagnosticSn}，首个结束态={pendingTerminalStatus}，" +
+                     $"确认第{terminalConfirmStreak + 1}/{TerminalStatusConfirmCount}次无响应（{missReason}），" +
+                     $"已采信首次结果，请关注仪器连续响应能力。实际回读次数={terminalConfirmAttempts}");
+                FinishWithTerminalStatus(pendingTerminalStatus, "后续回读未取得确认，采信首次结果");
+            }
+
             // 步骤4：进入测试监控主循环
             // 实时监控测试过程，直到测试完成或超时
             while (true)
             {
                 try
                 {
+                    // 仅日志用：进入确认窗口后每多读一次就记一次（不参与判定，避免影响规则③④的语义）
+                    if (terminalConfirmStreak > 0) terminalConfirmAttempts++;
+
                     // 检查是否有外部停止信号
                     if (stop)
                     {
@@ -878,7 +935,10 @@ namespace AT9620
 
                         // 状态判定业务口径（影响本方法返回的 Success/Error，不影响 PLC/落库）：
                         // 1) 过程态——耐压仍在执行，清零可疑计数后继续轮询
-                        // 2) 已知结束态——立即结束；PASS 合格，其余按仪器原因 NG
+                        // 2) 已知结束态——先记录首个结束态，再回读确认 TerminalStatusConfirmCount 次：
+                        //    窗口内状态字段全一致 → 采信（PASS 合格，其余按仪器原因 NG）；
+                        //    窗口内出现不同的已知结束态 → 判通信异常（结果矛盾）；
+                        //    窗口内取不到确认包 → 采信首次结果 + 警告日志，不判通信异常（客户 v3 决策 1）
                         // 3) 未知状态——状态字段不可信（现场常见于干扰乱码如 Dwgll、?well）：
                         //    不立刻结束；连续 UnknownStatusConfirmCount 次仍不可信时按通信异常结束；
                         //    超时兜底仍由下方 totaltime+2s 负责
@@ -891,23 +951,60 @@ namespace AT9620
                         {
                             unknownStatusStreak = 0;
                             RecordTrustedSample(st, v, cur, instrT, elapsedPc);
-                            hasTrustedTerminalStatus = true;
 
-                            if (string.Equals(st, "PASS", StringComparison.OrdinalIgnoreCase))
+                            if (terminalConfirmStreak == 0)
                             {
-                                r.Success = true;
-                                Diag("【结束】仪器返回结束状态 PASS");
+                                // 规则①：首个结束态，先记录，不立刻采信
+                                pendingTerminalStatus = st;
+                                terminalConfirmStreak = 1;
+                                terminalConfirmAttempts = 1;      // 读到首个结束态的这次 Fetch 也算一次回读
+                                Diag($"【结束态确认】首个结束态={st}，开始回读确认（目标={TerminalStatusConfirmCount}次）");
+                            }
+                            else if (!string.Equals(pendingTerminalStatus, st, StringComparison.OrdinalIgnoreCase))
+                            {
+                                // 规则②：状态字段不一致 → 结果矛盾 → 通信异常（→ NG2）
+                                r.Error = string.Format("通信异常：结束态{0}次内不一致（{1}/{2}）",
+                                    TerminalStatusConfirmCount, pendingTerminalStatus, st);
+                                Diag($"【结束】{r.Error}");
+                                TryDiagLastSample();
+                                // hasTrustedTerminalStatus 保持 false，DCStableMaxVoltage 因此为空（结果矛盾不落电压）
+                                StopInstrumentBeforeAbnormalExit(r.Error);
+                                break;
                             }
                             else
                             {
-                                r.Error = st;
-                                Diag($"【结束】仪器返回结束状态：{st}");
+                                terminalConfirmStreak++;
                             }
-                            TryDiagLastSample();
-                            break;
+
+                            if (terminalConfirmStreak >= TerminalStatusConfirmCount)
+                            {
+                                // 规则①：3 次一致 → 采信
+                                FinishWithTerminalStatus(pendingTerminalStatus,
+                                    $"已连续{TerminalStatusConfirmCount}/{TerminalStatusConfirmCount}次一致确认");
+                                break;
+                            }
+
+                            // 未满 3 次：继续回读（不 break）。缺包由下方采样失败分支接管（规则③/④）。
+                            //
+                            // 【设计取舍说明（评审稿建议过、已决定不采纳）】
+                            // 评审稿指出：首个结束态之后若又读到过程态（Dwell 等），本代码不计入确认次数，
+                            // 实际补充 Fetch 可能超过 2 次。行为描述属实，但**不采纳**"过程态也直接采信首个结束态"的改法：
+                            // 反例 PASS → Dwell → SHORT —— 若在 Dwell 时就采信第一个 PASS，这只实际短路的产品会被
+                            // 判 PASS 放行（假放行，产品流入下工序）；现在的做法是继续回读，读到 SHORT 与 PASS 矛盾，
+                            // 判通信异常 → NG2，落在安全的一侧。
+                            // 过程态出现时不提前采信，继续回读：宁可多读几次，也不能把「PASS→过程态→SHORT」
+                            // 这类真实矛盾误判为 PASS 放行。代价只是节拍（+1~2 次 Fetch），由 terminalConfirmAttempts 记录在日志里。
                         }
                         else
                         {
+                            // 结束态之后读到无法识别的状态：同属"确认包不可用"，采信首次 + 告警（不判通信异常）
+                            if (terminalConfirmStreak > 0)
+                            {
+                                FinishByCarryForward($"第{terminalConfirmStreak + 1}次回读无法识别（末次={st}）");
+                                break;
+                            }
+
+                            // ↓ 以下为原有代码，一字不改（未知状态连续3次 → 通信异常，确认"坏"）
                             unknownStatusStreak++;
                             string rawPart = string.IsNullOrEmpty(LastFetchRaw) ? "(空)" : LastFetchRaw;
                             string phaseRef = lastSuccessParsedStatus ?? "尚无成功解析";
@@ -926,6 +1023,14 @@ namespace AT9620
                     }
                     else
                     {
+                        // 规则③④：结束态确认窗口内采样失败 → 采信首次结果 + 告警，不判通信异常
+                        if (terminalConfirmStreak > 0)
+                        {
+                            FinishByCarryForward("超时/空包");
+                            break;
+                        }
+
+                        // ↓ 以下为原有代码，一字不改
                         // 采样失败（超时/空包等）与“状态字段可疑”分属不同路径：中断连续可疑计数，避免与空包混算
                         unknownStatusStreak = 0;
                         double failElapsedPc = (DateTime.Now - dt).TotalSeconds;
@@ -945,6 +1050,13 @@ namespace AT9620
                     // 如果测试时间超过理论总时间+2秒（缓冲时间），认为测试异常
                     if ((DateTime.Now - dt).TotalSeconds > totaltime + 2)
                     {
+                        // 规则③④双保险：正常走不到（采样失败分支已先截获），保留防止极端时序下把缺包判成超时
+                        if (terminalConfirmStreak > 0)
+                        {
+                            FinishByCarryForward("等待超时");
+                            break;
+                        }
+
                         r.Error = "测试超时未完成";
                         Diag($"【结束】上位机判定超时（PC已耗时 > {totaltime + 2}s），最后成功解析阶段={lastSuccessParsedStatus ?? "无"}");
                         TryDiagLastSample();
@@ -1290,6 +1402,12 @@ namespace AT9620
 
     public class Result : ObservableObject
     {
+        /// <summary>
+        /// ACW/DCW 结束态确认后采信的仪器原码。缺包沿用首个结束态，矛盾或未取得结论时为空。
+        /// 过程回调仅反映当前采样，归档和分流以本字段为准。参数命令及查询响应沿用 Value。
+        /// </summary>
+        public string TerminalStatus { get; internal set; }
+
         public bool Success { get; set; } = false;
         public string Value { set; get; } = string.Empty;
         public string Error { get; set; }
