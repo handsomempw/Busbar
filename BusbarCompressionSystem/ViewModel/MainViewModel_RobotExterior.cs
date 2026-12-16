@@ -32,7 +32,7 @@ namespace BusbarCompressionSystem.ViewModel
         /// 将视觉结果发送给机器人，作为 CHECK 与AOI流程之间的联动回执。
         /// 发送成功时同步记录通讯日志；发送失败由底层 TCP 事件和断线提示接管。
         /// </summary>
-        /// <param name="cmd">发送给机器人控制器的指令码，如 OK、NG1、NG2、NG3 或 NG4。</param>
+        /// <param name="cmd">发送给机器人控制器的指令码，OK / NG1 前检 / NG2 高风险 / NG3 低风险 / NG4 视觉。</param>
         public void SendMsgRobot(string cmd)
         {
             DataModel.Settingmodel.TcpServerRobot.SendMessage(cmd);
@@ -369,7 +369,7 @@ namespace BusbarCompressionSystem.ViewModel
         /// <summary>
         /// 标准产线 CHECK 报工对耐压可信态的归类。
         /// Trusted：ACW/DCW 已形成仪器可信结束态，或双电测首项真实耐压 NG 已构成完整失败结论，按综合校验原文报工；
-        /// CommunicationFailure：已有电测行且 TVInfo 标记通信异常，机器人走 NG3，MES 文案与真阻值/压力 NG、未测区分；
+        /// CommunicationFailure：已有电测行且 TVInfo 标记通信异常，按 COMM_FAIL 归入 NG2，便于与测前参数异常区分；
         /// NotTested：本轮起点缺失，或本轮 ID 边界内缺少期望 ACW/DCW 过程行（含复测仅完成首项、历史次项仍在库的情形），文案与真阻值/压力 NG 区分。
         /// </summary>
         private enum StandardTvReportKind
@@ -378,16 +378,6 @@ namespace BusbarCompressionSystem.ViewModel
             CommunicationFailure,
             NotTested
         }
-
-        /// <summary>
-        /// 通信异常待复测写入 MES / 界面日志的固定原因，与真阻值压力 NG、本轮未测文案并列区分。
-        /// </summary>
-        private const string StandardTvCommunicationFailureResult = "电测通讯异常（待复测）";
-
-        /// <summary>
-        /// 本轮未形成 ACW/DCW 过程行时的 MES / 界面原因，供现场与真测 NG3、通信异常筛查区分。
-        /// </summary>
-        private const string StandardTvNotTestedResult = "电测未测试（待复测）";
 
         /// <summary>
         /// 按本轮期望 ACW/DCW 行是否齐全、是否通信异常，决定标准产线 CHECK 报工文案口径。
@@ -408,6 +398,13 @@ namespace BusbarCompressionSystem.ViewModel
                 return StandardTvReportKind.Trusted;
             }
 
+            // 新轮只有扫码占位时，上一轮通信异常属于历史证据，不能覆盖本轮拍照或参数结论。
+            long attemptId = sqlite.GetLatestStandardAttemptRecordId(wocode, partnoid, sn);
+            List<sqlite.ElectricalTestProcessRow> rows = sqlite.GetStandardElectricalTestProcessRows(wocode, partnoid, sn);
+            if (attemptId <= 0 || !rows.Any(item => item.Id >= attemptId
+                && !string.Equals(item.TestMode, "IR", StringComparison.OrdinalIgnoreCase)))
+                return StandardTvReportKind.NotTested;
+
             sqlite.ElectricalTestProcessRow failedFirstTestRow;
             bool firstTestCommunicationFailure;
             if (TryGetStandardDualTestFirstFailure(
@@ -421,7 +418,6 @@ namespace BusbarCompressionSystem.ViewModel
                 return StandardTvReportKind.Trusted;
             }
 
-            List<sqlite.ElectricalTestProcessRow> rows = sqlite.GetStandardElectricalTestProcessRows(wocode, partnoid, sn);
             List<string> expectedModes = GetStandardExpectedElectricalModes(includeIr: false);
             string firstNonIrMode = expectedModes.FirstOrDefault(mode =>
                 !string.Equals(mode, "IR", StringComparison.OrdinalIgnoreCase));
@@ -471,17 +467,35 @@ namespace BusbarCompressionSystem.ViewModel
         }
 
         /// <summary>
-        /// 将通信异常 / 本轮未测映射为机器人 NG3 与可区分的 MES 原因文案。
-        /// checkCode=1（无产品记录、TAKEPHOTO1 空/假等）一律不改写，保持更改前 NG1 机器人回包与「拍照留底不良」文案；
-        /// 本轮未测的新增报工只覆盖原先会落到 NG2/NG3 文案却因缺可信耐压而跳过报工的路径。
+        /// 「旧改写」实际生效的类别。返回值用于让<b>落库</b>与机器人回包 / MES 文案保持一致
+        /// （回包说 NG3 而库里写 NULL，会导致查询外挂查不出"本轮未测试"，也无法锁定通讯异常）。
+        /// </summary>
+        private enum StandardTvOutcomeOverride
+        {
+            /// <summary>未改写（新体系已判定 / 耐压可信 / 保留明确主因）。</summary>
+            None = 0,
+
+            /// <summary>改写为 NG2 高风险：电测通讯异常。</summary>
+            CommunicationFailure = 1,
+
+            /// <summary>改写为 NG3 低风险：本轮电测未测试。</summary>
+            NotTested = 2
+        }
+
+        /// <summary>
+        /// 将通信异常 / 本轮未测映射为机器人回包与可区分的 MES 原因文案。
+        /// 通信异常 → <b>NG2 高风险</b>（客户决策 2-b：产品已测但结果不可信）；
+        /// 本轮未测 → <b>NG3 低风险</b>（产品尚未测，可重测）。
+        /// 前检结果仅作最低优先级证据，实际电测通信异常优先。未测场景保留已有明确主因。
         /// </summary>
         /// <param name="kind">ClassifyStandardTvReportKind 的归类结果。</param>
         /// <param name="checkCode">sqlite.Check1/Check2 返回码：0合格，1拍照，2耐压，3阻值或压力，4AOI。</param>
-        /// <param name="msg">机器人回包，可被改写为 NG3。</param>
+        /// <param name="msg">机器人回包，可被改写。</param>
         /// <param name="resultstr">MES 报工与界面校验结果文案。</param>
         /// <param name="stageTag">CHECK1 或 CHECK2，写入现场日志。</param>
         /// <param name="sn">当前产品序列号。</param>
-        private void ApplyStandardIncompleteTvReportOutcome(
+        /// <returns>本次实际生效的改写类别；<see cref="StandardTvOutcomeOverride.None"/> 表示未改写。</returns>
+        private StandardTvOutcomeOverride ApplyStandardIncompleteTvReportOutcome(
             StandardTvReportKind kind,
             int checkCode,
             ref string msg,
@@ -489,52 +503,24 @@ namespace BusbarCompressionSystem.ViewModel
             string stageTag,
             string sn)
         {
-            // NG1 口径冻结：不改机器人码、不改 MES 原因文案；报工是否跳过由调用方按更改前门禁处理。
-            if (checkCode == 1)
-            {
-                return;
-            }
-
             if (kind == StandardTvReportKind.CommunicationFailure)
             {
-                msg = "NG3";
-                resultstr = StandardTvCommunicationFailureResult;
-                writeLog($"[{stageTag}] 电测通讯异常按NG3分流并报工，SN={sn}", true);
-                return;
+                msg = NgRiskLevel.HighProtocol;
+                resultstr = NgRiskLevel.HighProtocol + "|" + NgFailureCodes.CommFail + "|" +
+                            NgFailureCodes.GetDisplayName(NgFailureCodes.CommFail);
+                writeLog($"[{stageTag}] 电测通讯异常按{msg}高风险分流并报工（产品已测但结果不可信），SN={sn}", true);
+                return StandardTvOutcomeOverride.CommunicationFailure;
             }
 
-            if (kind == StandardTvReportKind.NotTested)
+            if (kind == StandardTvReportKind.NotTested && checkCode != 1)
             {
-                msg = "NG3";
-                resultstr = StandardTvNotTestedResult;
-                writeLog($"[{stageTag}] 本轮电测未测试按NG3分流并报工，SN={sn}", true);
-            }
-        }
-
-        /// <summary>
-        /// 标准产线 CHECK 报工门禁：NG1 且耐压未形成可信结束态时跳过报工，与更改前 ShouldSkip 对拍照不良路径一致；
-        /// 其余（含本轮未测、通信异常改写后的 NG3）执行报工。点检不报工规则仍由调用方单独处理。
-        /// </summary>
-        /// <param name="checkCode">sqlite.Check1/Check2 返回码。</param>
-        /// <param name="tvReportKind">耐压可信态归类。</param>
-        /// <param name="stageTag">CHECK1 或 CHECK2。</param>
-        /// <param name="sn">当前产品序列号。</param>
-        /// <returns>true 表示应调用 report/report2；false 表示跳过报工。</returns>
-        private bool ShouldReportStandardCheckOutcome(
-            int checkCode,
-            StandardTvReportKind tvReportKind,
-            string stageTag,
-            string sn)
-        {
-            if (checkCode == 1 && tvReportKind != StandardTvReportKind.Trusted)
-            {
-                writeLog(
-                    $"[{stageTag}] 拍照留底不良且耐压未取得仪器可信结束态，保留MES过程数据，跳过报工（保持NG1原口径），SN={sn}",
-                    true);
-                return false;
+                msg = NgRiskLevel.LowProtocol;                       // 保持 NG3（产品尚未测 → 低风险可重测）
+                resultstr = NgRiskLevel.LowProtocol + "|" + NgFailureCodes.CommFail + "|电测未测试";
+                writeLog($"[{stageTag}] 本轮电测未测试按{msg}分流并报工，SN={sn}", true);
+                return StandardTvOutcomeOverride.NotTested;
             }
 
-            return true;
+            return StandardTvOutcomeOverride.None;
         }
 
         /// <summary>
@@ -693,8 +679,8 @@ namespace BusbarCompressionSystem.ViewModel
                 || string.IsNullOrWhiteSpace(productInfo.SN)
                 || string.IsNullOrWhiteSpace(productInfo.WOCODE))
             {
-                writeLog($"[{stageTag}] IR点检产品码不完整，已返回NG2进入NG分流。", true);
-                SendMsgRobot("NG2");
+                writeLog($"[{stageTag}] IR点检产品码不完整，已返回{NgRiskLevel.HighProtocol}进入NG分流（FailureCode={NgFailureCodes.CommFail}）。", true);
+                SendMsgRobot(NgRiskLevel.HighProtocol);
                 return;
             }
 
@@ -711,8 +697,8 @@ namespace BusbarCompressionSystem.ViewModel
                 string missingReason = currentRunKnown
                     ? "本轮IR测试结果尚未形成"
                     : "本次点检扫码上下文缺失";
-                writeLog($"[{stageTag}] IR点检结算失败，SN={productInfo.SN}, WO={productInfo.WOCODE}, 原因={missingReason}，已返回NG2进入NG分流。", true);
-                SendMsgRobot("NG2");
+                writeLog($"[{stageTag}] IR点检结算失败，SN={productInfo.SN}, WO={productInfo.WOCODE}, 原因={missingReason}，已返回{NgRiskLevel.HighProtocol}进入NG分流（FailureCode={NgFailureCodes.CommFail}）。", true);
+                SendMsgRobot(NgRiskLevel.HighProtocol);
                 return;
             }
 
@@ -721,7 +707,8 @@ namespace BusbarCompressionSystem.ViewModel
             bool inspectionPassed = actualOk == expectedOk;
             string expectedText = expectedOk ? "OK" : "NG";
             string actualText = actualOk ? "OK" : "NG";
-            string robotMessage = actualOk ? "OK" : "NG2";
+            // IR 只有两点制 GD/NG，无法再细分等级；客户决策 2-b：产品已测、结果不可信 → 保持高风险口径
+            string robotMessage = actualOk ? NgRiskLevel.OkProtocol : NgRiskLevel.HighProtocol;
             string resultstr = $"IR_{expectedText}点检{(inspectionPassed ? "通过" : "不通过")}(实测{actualText})";
 
             string inspectionPartNoId = string.IsNullOrWhiteSpace(resultContext.PartNoId)
@@ -781,7 +768,7 @@ namespace BusbarCompressionSystem.ViewModel
         ///    - 从PLC读取当前产品编号（SN）
         ///    - 从PLC读取压力测试数据（平均值、最大值、最小值）
         ///    - 调用sqlite.Check1校验拍照留底、耐压测试、阻值测试
-        ///    - 根据校验结果返回OK/NG1/NG2/NG3给机器人
+        ///    - 根据校验和 AOI 入口结果返回 OK 或 NG1 至 NG4 给机器人
         ///    - 按测试模式从 SQLite 上传本轮期望电测过程数据到 MES，并报工一次
         /// 
         /// 3. "CHECK2" - 第二次数据校验（最终出站前）
@@ -921,8 +908,8 @@ namespace BusbarCompressionSystem.ViewModel
                     int inspectionMatchCount = GetInspectionSnMatchCount(snCode);
                     if (inspectionMatchCount > 1)
                     {
-                        writeLog($"[CHECK1] 点检SN配置重复，SN={snCode}, 命中配置数={inspectionMatchCount}，已返回NG2进入NG分流。", true);
-                        SendMsgRobot("NG2");
+                        writeLog($"[CHECK1] 点检SN配置重复，SN={snCode}, 命中配置数={inspectionMatchCount}，已返回{NgRiskLevel.HighProtocol}进入NG分流（FailureCode={NgFailureCodes.ConfigError}，不落 RISK_LEVEL 以免锁定点检SN）。", true);
+                        SendMsgRobot(NgRiskLevel.HighProtocol);
                         return;
                     }
 
@@ -985,7 +972,7 @@ namespace BusbarCompressionSystem.ViewModel
                         #endregion
 
                         // 点检SN码：根据实际测试数据进行综合判断（不调用数据库校验）
-                        string MSG = "NG1";
+                        string MSG = NgRiskLevel.PhotoProtocol;
                         string resultstr = "拍照留底不良";
                         
                         // 从 ProductInfoRecords 中获取实际测试数据（拍照留底、耐压、阻值、压力等）
@@ -1004,44 +991,53 @@ namespace BusbarCompressionSystem.ViewModel
                             if (isAoiInspectionSN)
                             {
                                 // AOI 点检 SN：CHECK1 场景下直接视为 OK（不考虑耐压/阻值等结果）
-                                MSG = "OK";
+                                MSG = NgRiskLevel.OkProtocol;
                                 resultstr = "合格";
                             }
                             else
                             {
-                                // 耐压点检 SN：根据实际测试数据综合判断（逻辑同 Check1）
+                                // 耐压点检 SN：if 链结构保留（便于 review），但只产出 FailureCode，等级由分类器统一给
+                                string inspectionFailureCode = null;
+                                // 点检不读库，但"仪器码 → 等级"同样必须听 xml 的显式配置（否则 ERROR/RISELOW 点检会判成 NG2）
+                                var evidence = new NgJudgementInput { TvInfo = pi.TVInfo };
                                 if (!pi.TakePhoto1)
-                                {
-                                    MSG = "NG1";
-                                    resultstr = "拍照留底不良";
-                                }
-                                // 先判断阻值，再判断耐压；RES 大于阈值为不合格
+                                    inspectionFailureCode = NgFailureCodes.PrePhotoNg;
                                 else if (pi.Res > DataModel.Processmodel.ResParameter.Max_Res)
                                 {
-                                    sqlite.WriteErrorLog("[追踪]点检阻值阈值判定NG3",
+                                    sqlite.WriteErrorLog("[追踪]点检阻值阈值判定",
                                         $"RES={pi.Res} > Max_Res={DataModel.Processmodel.ResParameter.Max_Res}",
                                         pi.Productinfo?.SN ?? "", pi.Productinfo?.WOCODE ?? "");
-                                    MSG = "NG3";
-                                    resultstr = "阻值或压力测试不合格";
+                                    inspectionFailureCode = NgFailureCodes.ResOver;
                                 }
                                 else if (pi.TVMaxVoltage == 0 || pi.TVMaxVoltage == -1 || !pi.TVResult)
                                 {
-                                    MSG = "NG2";
-                                    resultstr = "耐压测试不合格";
+                                    // 细分：通信异常 → COMM_FAIL(NG2)；仪器结束态 → 由 耐压状态映射.xml 决定等级
+                                    // （改造前统一判 NG2，无法区分击穿/短路/超上限/超下限）
+                                    TvStatusTranslator.ApplyTerminalEvidence(ref evidence, pi.TerminalStatus);
+                                    inspectionFailureCode = evidence.TvFailureCode ?? NgFailureCodes.CommFail;
+                                    if (evidence.TvFailureCode == null) evidence.TvConfiguredRisk = null;
                                 }
                                 // 压力失败判定为NG3（与阻值同级）
                                 // 直接使用本地变量PressureResult，避免异步更新时序问题导致误判
                                 // 因为updatepressure()是异步的(BeginInvoke)，此时pi.Pressure_Result可能还未更新
                                 else if (!PressureResult)
                                 {
-                                    MSG = "NG3";
-                                    resultstr = "阻值或压力测试不合格";
+                                    inspectionFailureCode = NgFailureCodes.PressureOver;
                                 }
-                                else
-                                {
-                                    MSG = "OK";
-                                    resultstr = "合格";
-                                }
+
+                                // PersistedFailureCode = 这里复用分类器「码→等级」分支，不是读库；
+                                // PersistedRisk = xml 对该仪器码的显式配置，保证点检与量产件判级同源
+                                NgJudgement inspectionJudgement = string.IsNullOrEmpty(inspectionFailureCode)
+                                    ? new NgJudgement { Risk = RiskLevel.None, Reason = "点检全部合格" }
+                                    : NgFailureClassifier.Classify(new NgJudgementInput
+                                    {
+                                        PersistedFailureCode = inspectionFailureCode,
+                                        PersistedRisk = evidence.TvConfiguredRisk,
+                                        TvFailureCode = evidence.TvFailureCode,
+                                        TvFailureName = evidence.TvFailureName,
+                                        ResMax = DataModel.Processmodel.ResParameter.Max_Res
+                                    });
+                                ApplyJudgementToOutcome(inspectionJudgement, ref MSG, ref resultstr, "点检CHECK1", isInspection: true);
                             }
                         }
 
@@ -1122,97 +1118,124 @@ namespace BusbarCompressionSystem.ViewModel
                             DataModel.Processmodel.ResParameter.Max_Res,
                             aoiOnlyMode: isAoiOnlyMode,
                             expectedElectricalModes: expectedElectricalModes);
-                        string MSG = "NG1";
+                        string MSG = NgRiskLevel.PhotoProtocol;
                         // 初始化resultstr为"拍照留底不良"作为默认值（兜底）
                         // 实际会根据Check1返回值在switch中被覆盖
                         string resultstr = "拍照留底不良";
                         // 根据Check1返回的错误代码，映射为机器人可识别的消息和中文结果描述
                         // Check1返回值：0=全部合格, 1=拍照不良, 2=耐压不良, 3=阻值或压力不良
                         // 注意：case 4(AOI不良)在Check1中不会出现，仅在Check2中才有
+                        // 说明：本 switch 现在只作「兜底文案」，最终等级与文案由下方 ApplyJudgementToOutcome 统一给出
                         switch (r)
                         {
                             case 0:
                                 {
-                                    MSG = "OK";
+                                    MSG = NgRiskLevel.OkProtocol;
                                     resultstr = "合格";
                                     break;
                                 }
                             case 1:
                                 {
-                                    MSG = "NG1";
+                                    MSG = NgRiskLevel.PhotoProtocol;
                                     resultstr = "拍照留底不良";
                                     break;
                                 }
                             case 2:
                                 {
-                                    MSG = "NG2";
+                                    MSG = NgRiskLevel.HighProtocol;
                                     resultstr = "耐压测试不合格";
                                     break;
                                 }
                             case 3:
                                 {
-                                    MSG = "NG3";
+                                    MSG = NgRiskLevel.LowProtocol;
                                     resultstr = "阻值或压力测试不合格";
                                     break;
                                 }
                             case 4:
                                 {
-                                    MSG = "NG4";
+                                    MSG = NgRiskLevel.AoiProtocol;
                                     resultstr = "AOI测试不合格";
                                     break;
                                 }
                         }
 
-                        // 通信异常 / 本轮未测：机器人 NG3 分流，MES 用独立原因报工，与真阻值压力 NG、真耐压 NG 区分。
+                        // 汇总本轮明确不良，分类器无主因时保留原校验码与电测完整性判断。
+                        // 注意：ⓐ pressureResultOverride 传 null 的前提是 MainViewModel.cs 里 PLC_ReadUint16 +
+                        //    sqlite.UpdatePressure 是同步调用且在 Check1 之前（异步的只有 UI 侧 updatepressure）；
+                        //    ⓑ r==4 在 Check1 不会出现，aoiNg 恒为 false。
+                        NgJudgement judgement = JudgeCurrentProduct(
+                            "CHECK1",
+                            DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
+                            DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
+                            DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
+                            pressureResultOverride: null,
+                            aoiNg: false,
+                            aoiNgPoints: null,
+                            isInspection: false);
+
+                        // 通信异常 / 本轮未测：机器人分流，MES 用独立原因报工，与真阻值压力 NG、真耐压 NG 区分。
                         StandardTvReportKind tvReportKind = ClassifyStandardTvReportKind(
                             DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
                             DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
                             DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN);
-                        ApplyStandardIncompleteTvReportOutcome(
-                            tvReportKind,
-                            r,
-                            ref MSG,
-                            ref resultstr,
-                            "CHECK1",
-                            DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN);
+                        StandardTvOutcomeOverride tvOverride = StandardTvOutcomeOverride.None;
+                        judgement = NgFailureClassifier.ReconcileCheck(judgement, r, tvReportKind == StandardTvReportKind.Trusted);
+                        if (judgement.HasFailure && !(tvReportKind == StandardTvReportKind.CommunicationFailure
+                            && judgement.Risk == RiskLevel.Low))
+                        {
+                            ApplyJudgementToOutcome(judgement, ref MSG, ref resultstr, "CHECK1", isInspection: false);
+                        }
+                        else
+                        {
+                            tvOverride = ApplyStandardIncompleteTvReportOutcome(
+                                tvReportKind,
+                                r,
+                                ref MSG,
+                                ref resultstr,
+                                "CHECK1",
+                                DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN);
+                        }
 
                         // CHECK1=0 表示前置电测、阻值、压力和拍照留底均已满足 AOI 放行条件。
                         // 在发送机器人 OK 前累计一次 AOI 入口；后续 A1/A2/A3 指令属于同一轮 AOI，不再重复计数。
-                        if (r == 0
-                            && tvReportKind == StandardTvReportKind.Trusted
-                            && !RecordRetestEntry(
-                                AoiRetestScope,
-                                "AOI",
-                                DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
-                                DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
-                                DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID))
+                        // 新体系判出不良的产品不消耗 AOI 次数（原逻辑靠 r==0 隐式保证，这里显式加一道）。
+                        if (r == 0 && !judgement.HasFailure && tvReportKind == StandardTvReportKind.Trusted)
                         {
-                            // AOI 入口超限沿用 CHECK1 读码失败的交互约定：界面报警并结束本次机器人交互。
-                            return;
+                            var product = DataModel.Processmodel.TakePhotoTestMode2.Productinfo;
+                            var entry = RecordRetestEntry(AoiRetestScope, "AOI", product.SN, product.WOCODE, product.PartNOID);
+                            if (entry != sqlite.EntryDecision.Allowed)
+                            {
+                                judgement = NgStationRouting.ResolveAoiEntry(entry);
+                                ApplyJudgementToOutcome(judgement, ref MSG, ref resultstr, "CHECK1", false);
+                            }
                         }
 
-                        #region 保存过程数据到服务器
-
-                        SaveStandardElectricalProcessDataToMes(
-                            "CHECK1",
-                            DataModel.Settingmodel.SETTING_DATA.StationCode,
-                            DataModel.Settingmodel.SETTING_DATA.MachineID,
-                            DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
+                        // 先登记本轮隔离依据，避免 MES 等待或机器人取走产品后重扫早于本地记录。
+                        PersistCheckOutcome(
+                            judgement,
+                            tvOverride,
                             DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
+                            DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
                             DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
-                            resultstr,
-                            uploadAllModes: true);
-                        #endregion
-                        #region 汇报结果数据
-                        // NG1+未可信耐压：跳过报工（更改前口径）；本轮未测/通信异常在非 NG1 路径上改写为 NG3 后报工。
-                        if (ShouldReportStandardCheckOutcome(
-                            r,
-                            tvReportKind,
-                            "CHECK1",
-                            DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN))
+                            "CHECK1");
+
+                        #region 过程上传与报工
+                        if (NgStationRouting.ShouldReport(MSG))
                         {
+                            SaveStandardElectricalProcessDataToMes(
+                                "CHECK1",
+                                DataModel.Settingmodel.SETTING_DATA.StationCode,
+                                DataModel.Settingmodel.SETTING_DATA.MachineID,
+                                DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
+                                DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
+                                DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
+                                resultstr,
+                                uploadAllModes: true);
                             report(ss[1], ss[0], resultstr);
                         }
+                        else
+                            writeLog($"[CHECK1] SN={DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN}，拍照留底不良，跳过电测报工", false);
                         #endregion
 
                         writeLog($"数据校验1->结果:{resultstr}");
@@ -1229,8 +1252,8 @@ namespace BusbarCompressionSystem.ViewModel
                     int inspectionMatchCount = GetInspectionSnMatchCount(currentSN);
                     if (inspectionMatchCount > 1)
                     {
-                        writeLog($"[CHECK2] 点检SN配置重复，SN={currentSN}, 命中配置数={inspectionMatchCount}，已返回NG2进入NG分流。", true);
-                        SendMsgRobot("NG2");
+                        writeLog($"[CHECK2] 点检SN配置重复，SN={currentSN}, 命中配置数={inspectionMatchCount}，已返回{NgRiskLevel.HighProtocol}进入NG分流（FailureCode={NgFailureCodes.ConfigError}，不落 RISK_LEVEL 以免锁定点检SN）。", true);
+                        SendMsgRobot(NgRiskLevel.HighProtocol);
                         return;
                     }
 
@@ -1257,10 +1280,10 @@ namespace BusbarCompressionSystem.ViewModel
                         // 3. 不再调用 sqlite.Check2，避免重复访问数据库；
                         // 4. 仅将最终判定结果连同过程数据一起 SaveBusBarData 到 MES，不做报工。
                          // 点检SN码：耐压点检按电测与压力结果判断，AOI结果仅保留过程追溯；AOI点检使用独立判定口径。
-                        string MSG = "NG1";
+                        string MSG = NgRiskLevel.PhotoProtocol;
                         string resultstr = "拍照留底不良";
-                        
-                         // 从 ProductInfoRecords 中获取实际测试数据（拍照留底、耐压、阻值、压力和 AOI 追溯结果）
+
+                        // 从 ProductInfoRecords 中获取实际测试数据（拍照留底、耐压、阻值、压力和 AOI 追溯结果）
                         ProductInfoRecord pi = null;
                         foreach (var p in DataModel.Recordmodel.ProductInfoRecords)
                         {
@@ -1282,20 +1305,22 @@ namespace BusbarCompressionSystem.ViewModel
                             {
                                 // AOI 点检 SN：只判断 AOI 结果，跳过拍照、耐压、阻值检查
                                 // AOI NG点检：全部判定工具须为 NG 或 NG2，才向 PLC 写通过信号
+                                // 注意：WriteAOI_NG_InspectionSignal(1/0) 是 M 寄存器点检结果信号，一行都不能动
                                 if (isAoiNGInspection)
                                 {
                                     bool allToolsNG = CheckAllAOIToolsNG();
+                                    string aoiPoints = BuildAoiNgPointList();
 
                                     if (allToolsNG)
                                     {
-                                        MSG = "NG4";
-                                        resultstr = "AOI_NG点检通过(所有工具均为NG/NG2)";
+                                        MSG = NgRiskLevel.AoiProtocol;
+                                        resultstr = NgRiskLevel.AoiProtocol + "|" + NgFailureCodes.AoiNg + "|" + aoiPoints + "|点检通过(所有工具均为NG/NG2)";
                                         WriteAOI_NG_InspectionSignal(1);
                                     }
                                     else
                                     {
-                                        MSG = "NG4";
-                                        resultstr = "AOI_NG点检不通过(存在OK或未完成工具)";
+                                        MSG = NgRiskLevel.AoiProtocol;
+                                        resultstr = NgRiskLevel.AoiProtocol + "|" + NgFailureCodes.AoiNg + "|" + aoiPoints + "|点检不通过(存在OK或未完成工具)";
                                         WriteAOI_NG_InspectionSignal(0);
                                     }
                                 }
@@ -1307,12 +1332,12 @@ namespace BusbarCompressionSystem.ViewModel
 
                                     if (!allToolsOK)
                                     {
-                                        MSG = "NG4";
-                                        resultstr = "AOI测试不合格";
+                                        MSG = NgRiskLevel.AoiProtocol;
+                                        resultstr = NgRiskLevel.AoiProtocol + "|" + NgFailureCodes.AoiNg + "|" + BuildAoiNgPointList();
                                     }
                                     else
                                     {
-                                        MSG = "OK";
+                                        MSG = NgRiskLevel.OkProtocol;
                                         resultstr = "合格";
                                     }
                                 }
@@ -1320,36 +1345,45 @@ namespace BusbarCompressionSystem.ViewModel
                             else
                             {
                                  // 耐压点检 SN：判断拍照、耐压、阻值和压力；AOI 结果保留在记录中供追溯。
+                                // if 链结构保留（便于 review），只产出 FailureCode，等级由分类器统一给
+                                string inspectionFailureCode = null;
+                                // 点检不读库，但"仪器码 → 等级"同样必须听 xml 的显式配置
+                                var evidence = new NgJudgementInput { TvInfo = pi.TVInfo };
                                 if (!pi.TakePhoto1)
-                                {
-                                    MSG = "NG1";
-                                    resultstr = "拍照留底不良";
-                                }
-                                // 先判断阻值，再判断耐压；RES 大于阈值为不合格
+                                    inspectionFailureCode = NgFailureCodes.PrePhotoNg;
                                 else if (pi.Res > DataModel.Processmodel.ResParameter.Max_Res)
                                 {
-                                    sqlite.WriteErrorLog("[追踪]点检阻值阈值判定NG3",
+                                    sqlite.WriteErrorLog("[追踪]点检阻值阈值判定",
                                         $"RES={pi.Res} > Max_Res={DataModel.Processmodel.ResParameter.Max_Res}",
                                         pi.Productinfo?.SN ?? "", pi.Productinfo?.WOCODE ?? "");
-                                    MSG = "NG3";
-                                    resultstr = "阻值或压力测试不合格";
+                                    inspectionFailureCode = NgFailureCodes.ResOver;
                                 }
                                 else if (pi.TVMaxVoltage == 0 || pi.TVMaxVoltage == -1 || !pi.TVResult)
                                 {
-                                    MSG = "NG2";
-                                    resultstr = "耐压测试不合格";
+                                    // 细分：通信异常 → COMM_FAIL(NG2)；仪器结束态 → 由 耐压状态映射.xml 决定等级
+                                    TvStatusTranslator.ApplyTerminalEvidence(ref evidence, pi.TerminalStatus);
+                                    inspectionFailureCode = evidence.TvFailureCode ?? NgFailureCodes.CommFail;
+                                    if (evidence.TvFailureCode == null) evidence.TvConfiguredRisk = null;
                                 }
-                                // 判断压力结果
+                                // 判断压力结果（CHECK2 用已异步写入内存的 pi.Pressure_Result）
                                 else if (!pi.Pressure_Result)
                                 {
-                                    MSG = "NG3";
-                                    resultstr = "阻值或压力测试不合格";
+                                    inspectionFailureCode = NgFailureCodes.PressureOver;
                                 }
-                                 else
-                                {
-                                    MSG = "OK";
-                                    resultstr = "合格";
-                                }
+
+                                // PersistedFailureCode = 这里复用分类器「码→等级」分支，不是读库；
+                                // PersistedRisk = xml 对该仪器码的显式配置，保证点检与量产件判级同源
+                                NgJudgement inspectionJudgement = string.IsNullOrEmpty(inspectionFailureCode)
+                                    ? new NgJudgement { Risk = RiskLevel.None, Reason = "点检全部合格" }
+                                    : NgFailureClassifier.Classify(new NgJudgementInput
+                                    {
+                                        PersistedFailureCode = inspectionFailureCode,
+                                        PersistedRisk = evidence.TvConfiguredRisk,
+                                        TvFailureCode = evidence.TvFailureCode,
+                                        TvFailureName = evidence.TvFailureName,
+                                        ResMax = DataModel.Processmodel.ResParameter.Max_Res
+                                    });
+                                ApplyJudgementToOutcome(inspectionJudgement, ref MSG, ref resultstr, "点检CHECK2", isInspection: true);
                             }
                         }
 
@@ -1395,84 +1429,123 @@ namespace BusbarCompressionSystem.ViewModel
                             DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
                             DataModel.Processmodel.ResParameter.Max_Res,
                             aoiOnlyMode: isAoiOnlyMode);
-                        string MSG = "NG1";
+                        string MSG = NgRiskLevel.PhotoProtocol;
                         string resultstr = "拍照留底不良";
                         switch (r)
                         {
                             case 0:
                                 {
-                                    MSG = "OK";
+                                    MSG = NgRiskLevel.OkProtocol;
                                     resultstr = "合格";
                                     break;
                                 }
                             case 1:
                                 {
-                                    MSG = "NG1";
+                                    MSG = NgRiskLevel.PhotoProtocol;
                                     resultstr = "拍照留底不良";
                                     break;
                                 }
                             case 2:
                                 {
-                                    MSG = "NG2";
+                                    MSG = NgRiskLevel.HighProtocol;
                                     resultstr = "耐压测试不合格";
                                     break;
                                 }
                             case 3:
                                 {
-                                    MSG = "NG3";
+                                    MSG = NgRiskLevel.LowProtocol;
                                     resultstr = "阻值或压力测试不合格";
                                     break;
                                 }
                             case 4:
                                 {
-                                    MSG = "NG4";
+                                    MSG = NgRiskLevel.AoiProtocol;
                                     resultstr = "AOI测试不合格";
                                     break;
                                 }
                         }
 
-                        // 与 CHECK1 同口径：非 NG1 的未测/通信异常改写报工2；NG1 且未可信耐压仍跳过报工2。
+                        // 汇总本轮明确不良，分类器无主因时保留原校验码与电测完整性判断。
+                        // aoiNg 判据：优先用 pi.AppearanceInspection（走"整轮拍齐且全 OK"闸门后的结论，最可信），
+                        // 避免直接读 ToolStatus（第 2 层禁区）；r==4 时 Check2 已明确给出 AOI 分支（含字段为空/为 false）。
+                        string check2AoiPoints = null;
+                        bool aoiNg = false;
+                        ProductInfoRecord check2Pi;
+                        if (TryFindProductInfoRecord(DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN, out check2Pi)
+                            && check2Pi != null && !check2Pi.AppearanceInspection)
+                        {
+                            aoiNg = true;
+                        }
+                        if (r == 4) aoiNg = true;
+                        if (aoiNg) check2AoiPoints = BuildAoiNgPointList();
+
+                        NgJudgement judgement2 = JudgeCurrentProduct(
+                            "CHECK2",
+                            DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
+                            DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
+                            DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
+                            pressureResultOverride: null,
+                            aoiNg: aoiNg,
+                            aoiNgPoints: check2AoiPoints,
+                            isInspection: false);
+
                         StandardTvReportKind tvReportKind = ClassifyStandardTvReportKind(
                             DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
                             DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
                             DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN);
-                        ApplyStandardIncompleteTvReportOutcome(
-                            tvReportKind,
-                            r,
-                            ref MSG,
-                            ref resultstr,
-                            "CHECK2",
-                            DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN);
+                        StandardTvOutcomeOverride tvOverride = StandardTvOutcomeOverride.None;
+                        judgement2 = NgFailureClassifier.ReconcileCheck(judgement2, r, tvReportKind == StandardTvReportKind.Trusted);
+                        if (judgement2.HasFailure && !(tvReportKind == StandardTvReportKind.CommunicationFailure
+                            && judgement2.Risk == RiskLevel.Low))
+                        {
+                            ApplyJudgementToOutcome(judgement2, ref MSG, ref resultstr, "CHECK2", isInspection: false);
+                        }
+                        else
+                        {
+                            tvOverride = ApplyStandardIncompleteTvReportOutcome(
+                                tvReportKind,
+                                r,
+                                ref MSG,
+                                ref resultstr,
+                                "CHECK2",
+                                DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN);
+                        }
+
+                        // 先登记本轮隔离依据，避免 MES 等待或机器人取走产品后重扫早于本地记录。
+                        PersistCheckOutcome(
+                            judgement2,
+                            tvOverride,
+                            DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
+                            DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
+                            DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
+                            "CHECK2");
 
                         writeLog($"数据校验2->结果:{resultstr}");
                         SendMsgRobot(MSG);
 
-                        #region 保存过程数据到服务器
-
-                        SaveStandardElectricalProcessDataToMes(
-                            "CHECK2",
-                            DataModel.Settingmodel.SETTING_DATA.StationCode2,
-                            DataModel.Settingmodel.SETTING_DATA.MachineID,
-                            DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
-                            DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
-                            DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
-                            resultstr,
-                            uploadAllModes: false);
-
-                        #endregion
-                        #region 汇报结果数据
-                        if (ShouldReportStandardCheckOutcome(
-                            r,
-                            tvReportKind,
-                            "CHECK2",
-                            DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN))
+                        #region 过程上传与报工
+                        if (NgStationRouting.ShouldReport(MSG))
                         {
+                            SaveStandardElectricalProcessDataToMes(
+                                "CHECK2",
+                                DataModel.Settingmodel.SETTING_DATA.StationCode2,
+                                DataModel.Settingmodel.SETTING_DATA.MachineID,
+                                DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
+                                DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
+                                DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
+                                resultstr,
+                                uploadAllModes: false);
+
                             report2(
                                 DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
                                 DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
                                 resultstr);
                         }
+                        else
+                            writeLog($"[CHECK2] SN={DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN}，拍照留底不良，跳过电测报工", false);
                         #endregion
+
+
                     }
 
                 }

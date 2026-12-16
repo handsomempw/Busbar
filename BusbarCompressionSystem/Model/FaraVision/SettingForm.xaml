@@ -250,7 +250,8 @@
                     <ComboBox Grid.Row="1"  Grid.Column="1" Margin="2"  Text="{Binding TestMode,UpdateSourceTrigger=PropertyChanged}" IsEditable="True"  IsReadOnly="True" 
                             ItemsSource="{Binding Source={StaticResource testmodes}}"
                             SelectionChanged="TestMode_SelectionChanged"/>
-                    <TextBox Grid.Row="2" Grid.Column="1"   Margin="2" Text="{Binding Name}" />
+                    <TextBox Grid.Row="2" Grid.Column="1"   Margin="2" Text="{Binding Name}"
+                             ToolTip="命名规则：触发指令-工具序号，例如 A1-1、A1-2、A2-1。&#10;A1/A2 是机器人拍照指令，横杠后是工具序号。&#10;此名称会作为 AOI 不良点位报工内容（如 A1-5NG），请按现场配方约定填写。" />
                     <TextBox Grid.Row="3" Grid.Column="1"   Margin="2" Text="{Binding Command}" />
                     <TextBox Grid.Row="4" Grid.Column="1"   Margin="2" Text="{Binding ExposureTime}" />
                     <TextBox Grid.Row="5" Grid.Column="1"   Margin="2" Text="{Binding ProductPositionNO}" />

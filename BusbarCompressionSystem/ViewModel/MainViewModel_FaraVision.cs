@@ -1735,6 +1735,42 @@ namespace BusbarCompressionSystem.ViewModel
 
 
 
+        /// <summary>
+        /// 为新建工具补一个可读的默认名称（客户现场约定：触发指令-工具序号，如 A1-5）。
+        /// 只在 <paramref name="tool"/>.Name 为空时填充，绝不覆盖操作员已填的内容。
+        /// 规则：
+        ///   ① 触发指令为空            → "工具{N}"（避免生成 "-5" 这种残缺名）；
+        ///   ② 触发指令本身已是点位名  → 不填充，留给 <c>BuildAoiNgPointList</c> 的 {Command}-{Index} 兜底
+        ///      （ToolModel 模板默认 Command = "T1-1"，再拼 -N 会得到 "T1-1-5" 这种错误点位名）；
+        ///   ③ 其余（纯触发指令 A1/A2）→ "{Command}-{N}"，与客户示例一致。
+        /// 风险说明：本方法<b>纯 UI 层</b>改动，不参与任何判定逻辑；即使默认值算错，也只影响报工点位名的可读性，
+        /// 不影响 NG2/NG3 分级。BuildAoiNgPointList 的兜底必须保留，不要因为有了默认名就删掉兜底。
+        /// </summary>
+        /// <param name="tool">即将加入工程工具列表的工具。</param>
+        /// <param name="ordinal">该工具加入列表后的序号（1 起，与 ReindexToolsInMemory 的口径一致）。</param>
+        private void ApplyDefaultToolNameIfEmpty(ToolModel tool, int ordinal)
+        {
+            if (tool == null || !string.IsNullOrWhiteSpace(tool.Name)) return;
+            if (ordinal <= 0) return;
+
+            string command = (tool.Command ?? string.Empty).Trim();
+            if (command.Length == 0)
+            {
+                tool.Name = "工具" + ordinal;
+            }
+            else if (command.IndexOf('-') >= 0)
+            {
+                // 触发指令已是完整点位名（模板默认 T1-1），不覆盖，交给报工时的 {Command}-{Index} 兜底
+                return;
+            }
+            else
+            {
+                tool.Name = command + "-" + ordinal;
+            }
+
+            writeLog($"[AOI工具] 已为新建工具生成默认名称：名称={tool.Name}，指令={command}，序号={ordinal}", true);
+        }
+
         public void AddTool()
         {
             int index = DataModel.FaraVisionDataModel.Processmodel.Tools.Count;
@@ -1813,6 +1849,8 @@ namespace BusbarCompressionSystem.ViewModel
                 {
                     tool = new ToolModel();
                 }
+                // 新建工具给一个可读的点位默认名（纯 UI，不影响判定；已有名字不覆盖）
+                ApplyDefaultToolNameIfEmpty(tool, index + 1);
                 DataModel.FaraVisionDataModel.Processmodel.Tools.Insert(index, tool);
                 DataModel.FaraVisionDataModel.Processmodel.selectedindex = index;
                 ReindexToolsInMemory();

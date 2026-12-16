@@ -5,7 +5,6 @@ using System.Linq;
 using System.Text;
 using System.Xml;
 using System.Xml.Linq;
-using BusbarCompressionSystem.Model;
 
 namespace BusbarCompressionSystem.Utils
 {
@@ -34,28 +33,89 @@ namespace BusbarCompressionSystem.Utils
 
         private static Dictionary<string, string> _runtimeMappings = new Dictionary<string, string>(DefaultMappings, StringComparer.OrdinalIgnoreCase);
 
+        static TvStatusTranslator()
+        {
+            Reload(null);
+        }
+
+        /// <summary>
+        /// 将同一条工单或点检记录的耐压证据交给 CHECK。优先使用采信原码，避免中文重名或改名改变分流。
+        /// 历史记录和测前异常沿用 TVInfo。原码已退出码表时按通信异常处理，供现场核查配置。
+        /// </summary>
+        /// <param name="input">含显示文本、仪器合格标志和电压的本轮判定输入。</param>
+        /// <param name="terminalStatus">本轮 ACW/DCW 采信原码，旧库、测前失败及通信异常为空。</param>
+        public static void ApplyTerminalEvidence(ref NgJudgementInput input, string terminalStatus)
+        {
+            input.HasTerminalStatus = !string.IsNullOrWhiteSpace(terminalStatus);
+            input.TvConfiguredRisk = null;
+            input.TvFailureName = null;
+            if (input.HasTerminalStatus)
+            {
+                NgStatusRule rule;
+                input.TvCommunicationFailure = !NgStatusRuleTable.TryGet(terminalStatus, out rule);
+                input.TvFailureCode = rule == null ? NgFailureCodes.CommFail : rule.FailureCode;
+                input.TvFailureName = rule?.Display;
+                if (rule != null && rule.Risk != RiskLevel.None) input.TvConfiguredRisk = rule.Risk;
+                return;
+            }
+
+            input.TvCommunicationFailure = IsCommunicationFailure(input.TvInfo);
+            input.TvFailureCode = ResolveFailureCode(input.TvInfo);
+            NgStatusRule stored;
+            string text = RemoveTestModePrefix(input.TvInfo)?.Trim();
+            if (!string.IsNullOrEmpty(text) && NgStatusRuleTable.TryGetStoredStatus(text, out stored)
+                && string.Equals(input.TvFailureCode, stored.FailureCode, StringComparison.OrdinalIgnoreCase))
+            {
+                input.TvFailureName = stored.Display;
+                if (stored.Risk != RiskLevel.None) input.TvConfiguredRisk = stored.Risk;
+            }
+        }
+
         public static IReadOnlyDictionary<string, string> Defaults => DefaultMappings;
 
         /// <summary>
-        /// 用配置项重建运行时映射。默认码表始终作为底线保留；配置中的同名 Code 只覆盖 Display，
+        /// 用配置项重建运行时映射。默认码表始终作为底线保留；同名 Code 覆盖显示名和显式业务属性，
         /// 新增 Code 同时进入翻译表与可信结束态码表（供 AT9620 监控收工与落库判定共用）。
+        /// 同时刷新 <see cref="NgStatusRuleTable"/>（仪器码 → FailureCode/风险等级）。
         /// </summary>
         /// <param name="mappings">
-        /// 来自 <c>耐压状态映射.xml</c> 的 Code/Display 对；允许为 null，此时仅恢复默认映射。
+        /// 来自 <c>耐压状态映射.xml</c> 的 Code/Display/RiskLevel/FailureCode；允许为 null，此时仅恢复默认映射。
         /// </param>
         public static void Reload(IEnumerable<TvStatusMapping> mappings)
         {
             var map = new Dictionary<string, string>(DefaultMappings, StringComparer.OrdinalIgnoreCase);
+            var rules = new List<NgStatusRule>();
 
+            // 保留内置结束码，兼容仅提供中文显示名的历史 XML。
+            foreach (KeyValuePair<string, string> kv in DefaultMappings)
+                rules.Add(NgStatusRuleTable.Merge(kv.Key, kv.Value, null, null));
+
+            // 2) 配置文件覆盖/新增
             if (mappings != null)
             {
+                var overridden = new Dictionary<string, NgStatusRule>(StringComparer.OrdinalIgnoreCase);
                 foreach (var item in mappings.Where(m => !string.IsNullOrWhiteSpace(m?.Code) && !string.IsNullOrWhiteSpace(m.Display)))
                 {
-                    map[item.Code.Trim()] = item.Display.Trim();
+                    string code = item.Code.Trim();
+                    map[code] = item.Display.Trim();
+                    overridden[code] = NgStatusRuleTable.Merge(code, item.Display, item.RiskLevel, item.FailureCode);
                 }
+
+                // 用配置规则替换同名基线规则
+                for (int i = 0; i < rules.Count; i++)
+                {
+                    NgStatusRule hit;
+                    if (overridden.TryGetValue(rules[i].Code, out hit)) rules[i] = hit;
+                }
+
+                // 配置里的新增码
+                foreach (var pair in overridden)
+                    if (!rules.Exists(r => string.Equals(r.Code, pair.Key, StringComparison.OrdinalIgnoreCase)))
+                        rules.Add(pair.Value);
             }
 
             _runtimeMappings = map;
+            NgStatusRuleTable.Reload(rules);
         }
 
         /// <summary>
@@ -76,18 +136,33 @@ namespace BusbarCompressionSystem.Utils
         public const string DCW_PREFIX = "[DCW]";
 
         /// <summary>
-        /// 耐压仪未给出可信结束态时写入 SQLite 的固定状态。
-        /// 该状态表示本轮没有形成仪器判定；CHECK 阶段据此保留过程追溯，
-        /// 标准 CHECK1 可归入 NG3 待复测，CHECK2 与其它流程继续执行各自现有报工门禁。
+        /// 耐压仪给出「已测但结果不可信」的固定状态（如结束态 3 次不一致、Fetch 重试用尽）。
+        /// 语义（客户决策 2-b）：产品<b>已经测过</b>，只是结果不可信 → <b>NG2 高风险、永久不可复测</b>。
+        /// 注意与 <see cref="ParameterDownloadFailureStatus"/> / <see cref="ParameterReadbackFailureStatus"/> 区分：
+        /// 那两个是"产品尚未测试" → NG3 可复测。判断顺序见 <see cref="ResolveFailureCode"/>。
         /// </summary>
         public const string CommunicationFailureStatus = "通信异常";
 
         /// <summary>
-        /// 判断状态是否代表耐压通信或流程异常导致的无效测试结果。
+        /// 参数下发失败时写入 SQLite 的固定状态标记。
+        /// 与 <see cref="CommunicationFailureStatus"/> 严格区分：参数下发失败时产品<b>尚未测试</b> → 低风险可复测（NG3），
+        /// 而通讯异常时产品<b>已测但结果不可信</b> → 高风险不可复测（NG2）。二者绝不能共用同一个 marker。
+        /// </summary>
+        public const string ParameterDownloadFailureStatus = "参数下发失败";
+
+        /// <summary>
+        /// 参数回读失败时写入 SQLite 的固定状态标记（同属"产品尚未测试"→ NG3）。
+        /// </summary>
+        public const string ParameterReadbackFailureStatus = "参数回读失败";
+
+        /// <summary>
+        /// 判断状态是否代表耐压真实通讯异常（产品已测但结果不可信 → 高风险）。
         /// ACW/DCW 模式前缀允许存在；普通仪器结束态不命中该规则。
+        /// <b>参数下发/回读失败不是通讯异常</b>：它们使用独立标记（见 <see cref="ParameterDownloadFailureStatus"/>），
+        /// 不会被本方法命中；若有人把参数失败写成「通信异常：参数下发失败」，就会被误判为 NG2。
         /// </summary>
         /// <param name="status">SQLite 或内存中的耐压状态文本，可带 ACW/DCW 模式前缀。</param>
-        /// <returns>状态表示未取得可信仪器结束结果时返回 true。</returns>
+        /// <returns>状态表示"已测但结果不可信"时返回 true。</returns>
         public static bool IsCommunicationFailure(string status)
         {
             string text = RemoveTestModePrefix(status)?.Trim() ?? string.Empty;
@@ -224,6 +299,81 @@ namespace BusbarCompressionSystem.Utils
         }
 
         /// <summary>
+        /// TVInfo（可带 [ACW]/[DCW] 前缀）→ 风险等级，并告知该等级是否为 <c>耐压状态映射.xml</c> 显式配置。
+        /// <para>
+        /// risk 为有效等级，configured 标识显式配置或合格态。缺少有效配置时仍按仪器基线分级。
+        /// </para>
+        /// 语义：
+        /// <list type="bullet">
+        /// <item>空文本 → 返回 false（无结论，configured=false）；</item>
+        /// <item>通信异常 / 不在可信码表 → 返回 true 且 risk=High，configured=false（交固定码表兜底，仍为 NG2）；</item>
+        /// <item>命中码表 → 返回 true，risk=规则等级，configured=该码是否显式配了 RiskLevel。</item>
+        /// </list>
+        /// </summary>
+        /// <param name="tvInfo">落库/内存中的耐压状态原文，可带 [ACW]/[DCW] 前缀。</param>
+        /// <param name="risk">解析出的风险等级。</param>
+        /// <param name="configured">该等级是否来自 xml 的显式 RiskLevel 配置。</param>
+        /// <returns>给出了可用等级时返回 true。</returns>
+        public static bool TryResolveRiskLevel(string tvInfo, out RiskLevel risk, out bool configured)
+        {
+            risk = RiskLevel.None;
+            configured = false;
+
+            string text = RemoveTestModePrefix(tvInfo)?.Trim() ?? string.Empty;
+            if (text.Length == 0) return false;
+
+            // 通信异常与未知码：给出"高风险"这个安全值，但标记为"非显式配置"，不允许覆盖固定码表
+            if (IsCommunicationFailure(tvInfo))
+            {
+                risk = RiskLevel.High;
+                return true;
+            }
+
+            NgStatusRule rule;
+            if (!NgStatusRuleTable.TryGetStoredStatus(text, out rule))
+            {
+                risk = RiskLevel.High;          // 不在可信码表 → 通信异常口径
+                return true;
+            }
+
+            risk = rule.Risk;
+            configured = rule.RiskConfigured;
+            return true;
+        }
+
+        /// <summary>
+        /// TVInfo → FailureCode。PASS/空文本 → null；参数下发/回读失败 → PARAM_*；通信异常/未知码 → COMM_FAIL。
+        /// 例："[ACW]BREAKDOWN" → TV_BREAKDOWN；"[IR] NG" 不在码表 → COMM_FAIL（IR 只有两点制，无法细分）。
+        /// <para>
+        /// <b>判断顺序有意义：</b>"参数下发失败 / 参数回读失败"必须在 <see cref="IsCommunicationFailure"/> 之前匹配。
+        /// 二者同属"没有形成有效耐压结果"，但客户口径相反（参数类=产品未测→NG3；通讯类=产品已测→NG2），
+        /// 顺序写反会把可重测产品判成永久报废。
+        /// </para>
+        /// 兼容旧库历史行：历史行写的是"[ACW]通信异常：参数下发失败"（带通讯前缀），仍会按通讯异常判 NG2 —— 不回溯历史数据。
+        /// </summary>
+        /// <param name="tvInfo">落库/内存中的耐压状态原文。</param>
+        /// <returns>不良项目代码；合格返回 null。</returns>
+        public static string ResolveFailureCode(string tvInfo)
+        {
+            string text = RemoveTestModePrefix(tvInfo)?.Trim() ?? string.Empty;
+            if (text.Length == 0) return null;
+
+            // ① 参数类失败优先（产品尚未测试）
+            if (text.StartsWith(ParameterReadbackFailureStatus, StringComparison.OrdinalIgnoreCase))
+                return NgFailureCodes.ParamReadbackFail;
+            if (text.StartsWith(ParameterDownloadFailureStatus, StringComparison.OrdinalIgnoreCase))
+                return NgFailureCodes.ParamDownloadFail;
+
+            // ② 真通讯异常 / 未知码（产品已测或结果不可信）
+            if (IsCommunicationFailure(tvInfo)) return NgFailureCodes.CommFail;
+
+            NgStatusRule rule;
+            if (!NgStatusRuleTable.TryGetStoredStatus(text, out rule)) return NgFailureCodes.CommFail;
+            if (rule.Risk == RiskLevel.None) return null;      // PASS
+            return rule.FailureCode;
+        }
+
+        /// <summary>
         /// 从独立 XML 加载状态映射。
         /// 文件中每个 Map 的 Code 既是显示翻译键，也是可信结束态码；现场增加仪器新结束码时须同时写 Code 与 Display。
         /// 文件格式：
@@ -233,7 +383,7 @@ namespace BusbarCompressionSystem.Utils
         /// &lt;/StatusMappings&gt;
         /// </summary>
         /// <param name="xmlFilePath">配置目录下「耐压状态映射.xml」的完整路径。</param>
-        /// <param name="errorMessage">加载失败时的错误说明，成功时为空。</param>
+        /// <param name="errorMessage">加载失败时返回原因，成功时可包含缺省等级与实际采用等级的提示。</param>
         /// <returns>成功解析并 Reload 时返回 true；文件缺失或 XML 异常时返回 false。</returns>
         public static bool LoadFromXml(string xmlFilePath, out string errorMessage)
         {
@@ -254,10 +404,26 @@ namespace BusbarCompressionSystem.Utils
                     .Select(e => new TvStatusMapping
                     {
                         Code = e.Attribute("Code").Value,
-                        Display = e.Attribute("Display").Value
-                    });
+                        Display = e.Attribute("Display").Value,
+                        // 两个可选属性；老 xml 没有这两行时返回 null，仍按原逻辑工作（向后兼容）
+                        RiskLevel = e.Attribute("RiskLevel") != null ? e.Attribute("RiskLevel").Value : null,
+                        FailureCode = e.Attribute("FailureCode") != null ? e.Attribute("FailureCode").Value : null
+                    })
+                    .ToList();
 
                 Reload(mappings);
+
+                // 把缺省配置的风险一次性输出给调用方日志（不做启动自检，只做运行期提示）
+                var warns = new List<string>();
+                foreach (TvStatusMapping m in mappings)
+                {
+                    string warn;
+                    NgStatusRuleTable.GetEffective(m.Code, out warn);
+                    if (!string.IsNullOrEmpty(warn)) warns.Add(warn);
+                }
+                if (warns.Count > 0)
+                    errorMessage = string.Join("；", warns.ToArray());   // 成功返回 true，但 errorMessage 带告警，调用方照样打印
+
                 return true;
             }
             catch (Exception ex)
@@ -288,14 +454,18 @@ namespace BusbarCompressionSystem.Utils
                 var xdoc = new XDocument(
                     new XDeclaration("1.0", "utf-8", null),
                     new XComment(" 耐压测试状态映射配置 "),
-                    new XComment(" 格式: <Map Code=\"状态代码\" Display=\"中文描述\" /> "),
+                    new XComment(" 格式: <Map Code=\"状态代码\" Display=\"中文描述\" RiskLevel=NG2 或 NG3 FailureCode=\"不良项目代码\" /> "),
                     new XComment(" Code 同时作为仪器可信结束态白名单；新增现场结束码（如 HI-LIMIT、LO-LIMIT）须写入 Code "),
+                    new XComment(" RiskLevel 可选。NG2=高风险不可复测；NG3=低风险可复测；缺省或非法值按内置仪器规则，未知扩展项无业务映射时按 NG2 "),
+                    new XComment(" FailureCode 可选。缺省采用内置项目，扩展码派生 TV_<CODE>；PASS 固定合格 "),
                     new XComment(" 修改后需重启软件生效；同名 Code 覆盖中文，默认码表不会因删行而消失 "),
                     new XElement("StatusMappings",
-                        DefaultMappings.Select(kv =>
+                        NgStatusRuleTable.BuildDefaultRules(DefaultMappings).Select(kv =>
                             new XElement("Map",
-                                new XAttribute("Code", kv.Key),
-                                new XAttribute("Display", kv.Value)
+                                new XAttribute("Code", kv.Code),
+                                new XAttribute("Display", kv.Display),
+                                new XAttribute("RiskLevel", NgRiskLevel.ToDbText(kv.Risk) ?? string.Empty),
+                                new XAttribute("FailureCode", kv.FailureCode ?? string.Empty)
                             )
                         )
                     )
@@ -321,8 +491,17 @@ namespace BusbarCompressionSystem.Utils
     /// </summary>
     public class TvStatusMapping
     {
+        /// <summary>仪器结束码原文，同时作为可信结束态白名单。</summary>
         public string Code { get; set; }
+
+        /// <summary>中文描述。</summary>
         public string Display { get; set; }
+
+        /// <summary>可选。NG2 / NG3；空表示该结束态不是不良（如 PASS），或未配置（沿用仪器基线）。</summary>
+        public string RiskLevel { get; set; }
+
+        /// <summary>可选。不良项目代码；空表示使用派生码 TV_&lt;CODE&gt;。</summary>
+        public string FailureCode { get; set; }
     }
 }
 

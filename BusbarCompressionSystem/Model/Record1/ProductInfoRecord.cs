@@ -11,6 +11,10 @@ namespace BusbarCompressionSystem.Model.Record
 {
     public class ProductInfoRecord : ObservableObject
     {
+        /// <summary>点检及内存回查使用的本轮耐压结束码，独立于界面显示的中文 TVInfo。IR 和测前异常为空。</summary>
+        [System.Xml.Serialization.XmlIgnore]
+        public string TerminalStatus { get; set; }
+
         private int _dualYStationIndex;
         private long _databaseRowId;
         private float _res;

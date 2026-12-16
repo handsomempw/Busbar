@@ -181,57 +181,98 @@ namespace BusbarCompressionSystem.ViewModel
         /// AOI 在 CHECK1 前置条件全部通过后调用；电测只在当前测试模式首项调用，ACW、DCW、IR 后续子测试沿用本次入口。
         /// 耐压、IR、AOI 点检标准件沿用各自的点检判定和追溯流程，入口次数只统计普通产品，点检 SN 在累计前直接放行。
         /// 上限来自 MES「测试次数」；通过工单 SQLite 原子累加，超限时在启动检测前拦截并输出界面报警，
-        /// 由调用方回写当前工位既有失败完成信号；计数和表结构异常继续沿用原流程放行。
+        /// 电测首项遇到核验异常按本件设备异常处理，避免将数据库故障报为次数用尽。
         /// </summary>
         /// <param name="processScope">持久化统计类别；AOI 使用 AOI，ACW、DCW、IR 共用 ELECTRICAL。</param>
         /// <param name="stageName">操作员日志中的当前入口名称，例如 AOI、ACW、DCW 或 IR。</param>
         /// <param name="sn">环节开始前从 PLC 产品码校验得到的产品 SN。</param>
         /// <param name="wocode">与 SN 同时取得的工单号，用于定位本地工单数据库。</param>
         /// <param name="partnoid">当前产品规格编码，用于保持本地数据库定位接口一致。</param>
-        /// <returns>true 表示当前入口可以继续检测；false 表示已达工艺上限，本次扫码在检测启动前拦截。</returns>
-        private bool RecordRetestEntry(string processScope, string stageName, string sn, string wocode, string partnoid)
+        /// <returns>区分允许进入、历史隔离、次数用尽和工单库不可用。</returns>
+        private sqlite.EntryDecision RecordRetestEntry(string processScope, string stageName, string sn, string wocode, string partnoid)
         {
             string normalizedSn = (sn ?? string.Empty).Trim();
             string normalizedWoCode = (wocode ?? string.Empty).Trim();
             if (string.IsNullOrEmpty(normalizedSn) || string.IsNullOrEmpty(normalizedWoCode))
             {
-                writeLog($"[复测次数][{stageName}] SN或工单为空，次数记录失败，当前流程继续", true);
+                writeLog($"[复测入口][{stageName}] 产品编号或工单读取失败", true);
+                return sqlite.EntryDecision.Unavailable;
+            }
+
+            if (IsInspectionSn(normalizedSn)) return sqlite.EntryDecision.Allowed;
+
+            int limit = GetRetestEntryLimit();
+            int count;
+            var decision = sqlite.CheckAndCountEntry(normalizedWoCode, partnoid, normalizedSn, processScope, limit, out count);
+            string reason = decision == sqlite.EntryDecision.Allowed ? $"第{count}/{limit}次"
+                : decision == sqlite.EntryDecision.Locked ? "历史NG2锁定"
+                : decision == sqlite.EntryDecision.Limit ? $"次数已满{count}/{limit}"
+                : "复测次数读取失败";
+            writeLog($"[复测入口][{stageName}] SN={normalizedSn}，工单={normalizedWoCode}，{reason}", decision != sqlite.EntryDecision.Allowed);
+            return decision;
+        }
+
+        /// <summary>
+        /// 标准产品在 ACW/DCW 下发参数之前核对前检留底，双测第二项同样核对。
+        /// 未取得前检合格证据时完成当前 PLC 握手，仪器保持空闲，由 CHECK1 返回 NG1。
+        /// 点检和双 Y 继续各自的工艺。读码失败沿用该工位身份异常反馈。
+        /// </summary>
+        /// <param name="station">耐压工位 1 至 3，决定产品地址与完成地址。</param>
+        /// <returns>已处理跳过或身份异常时返回 true，调用方立即结束当前触发。</returns>
+        private bool SkipWithstandBeforeSetup(int station)
+        {
+            if (IsDualYElectricalTestModeActive()) return false;
+            string sn, wo, raw;
+            if (!TryReadProductCodeFromPlc(DataModel.Settingmodel.AddressSN + 25 * station,
+                $"耐压{station}", out sn, out wo, out raw))
+            {
+                if (station <= 2) WriteTvOkSignalForIrEnable(station, false);
+                PLC_write((DataModel.Settingmodel.AddressStart + 5 + 2 * station).ToString(), 2);
                 return true;
             }
+            return SkipWithstandForPhoto(station, sn, wo);
+        }
 
-            if (IsInspectionSn(normalizedSn))
-            {
-                writeLog($"[点检复测豁免][{stageName}] 类型={GetInspectionTypeText(normalizedSn)}，SN={normalizedSn}，不计入测试次数，当前流程继续");
-                return true;
-            }
-
-            int retestLimit = GetRetestEntryLimit();
-            int entryCount;
-            bool allowed;
-            bool recorded = sqlite.TryIncrementRetestEntryCount(
-                normalizedWoCode,
-                partnoid,
-                normalizedSn,
-                processScope,
-                retestLimit,
-                out entryCount,
-                out allowed);
-            if (!recorded)
-            {
-                writeLog($"[复测扫码][{stageName}] SN={normalizedSn}，次数记录失败，当前流程继续", true);
-                return true;
-            }
-
-            if (!allowed)
-            {
-                writeLog(
-                    $"[复测扫码拦截][{stageName}] SN={normalizedSn}，当前已完成{entryCount}/{retestLimit}次，本次扫码超限，已拦截检测",
-                    true);
-                return false;
-            }
-
-            writeLog($"[复测扫码][{stageName}] SN={normalizedSn}，第{entryCount}/{retestLimit}次，剩余{retestLimit - entryCount}次，已进入检测流程");
+        /// <summary>核对当前产品身份对应的前检行，避免参数下发期间产品切换或双测后续触发误启动仪器。</summary>
+        /// <param name="station">工位编号，1、2 同时关闭后续 IR 使能。</param>
+        /// <param name="sn">当前工位读取的产品序列号。</param>
+        /// <param name="wo">产品工单。</param>
+        /// <returns>前检缺图或缺少有效记录时返回 true，跳过测试和计数。</returns>
+        private bool SkipWithstandForPhoto(int station, string sn, string wo)
+        {
+            if (IsDualYElectricalTestModeActive() || IsInspectionSn(sn)
+                || sqlite.HasPassedPrecheck(wo, DataModel.Processmodel.PartNOID, sn)) return false;
+            if (station <= 2) WriteTvOkSignalForIrEnable(station, false);
+            int address = DataModel.Settingmodel.AddressStart + 5 + 2 * station;
+            bool written = PLC_write(address.ToString(), 1);
+            writeLog($"[耐压{station}] SN={sn}，前检拍照未通过，跳过电测，D{address}=1 写入{(written ? "成功" : "失败")}", !written);
             return true;
+        }
+
+        /// <summary>耐压首项完成复测核验。锁定或超限经 CHECK1 分流，数据库异常沿用本工位异常完成握手。</summary>
+        /// <param name="station">耐压工位号 1 至 3。</param>
+        /// <param name="mode">当前 ACW 或 DCW 模式。</param>
+        /// <param name="sn">从 PLC 取得的产品序列号。</param>
+        /// <param name="wo">当前工单号。</param>
+        /// <returns>允许启动仪器时为 true。异常仅反馈本工位，保留其余工位运行状态。</returns>
+        private bool CanStartWithstand(int station, string mode, string sn, string wo)
+        {
+            if (SkipWithstandForPhoto(station, sn, wo)) return false;
+            if (!IsFirstElectricalEntryTest(mode)) return true;
+            string part = DataModel.Processmodel.PartNOID;
+            var decision = RecordRetestEntry(ElectricalRetestScope, mode, sn, wo, part);
+            if (decision == sqlite.EntryDecision.Allowed) return true;
+
+            int address = DataModel.Settingmodel.AddressStart + 5 + station * 2;
+            if (station <= 2) WriteTvOkSignalForIrEnable(station, false);
+            if (decision == sqlite.EntryDecision.Unavailable)
+            {
+                if (!PLC_write(address.ToString(), 2))
+                    writeLog($"[耐压{station}] 核验异常反馈失败，SN={sn}，D{address}=2", true);
+            }
+            else
+                PersistRetestLimitAndRelease(station, $"耐压{station}", sn, wo, part, address, 1);
+            return false;
         }
 
         /// <summary>
@@ -1224,6 +1265,7 @@ namespace BusbarCompressionSystem.ViewModel
 
             meter.DiagnosticLog = line => WriteElectricalDiagLog(normSn, line);
             meter.CommunicationLog = line => WriteElectricalCommLog(normSn, line);
+            meter.DiagnosticSn = normSn;                 // 供「结束态确认」缺包警告日志带 SN
             try
             {
                 var r = meter.Start();
@@ -1233,7 +1275,7 @@ namespace BusbarCompressionSystem.ViewModel
                     errDisplay = "合格";
                 }
                 WriteElectricalDiagLog(normSn,
-                    $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}\t【会话结束】会话ID={sessionId}\t成功={(r.Success ? "是" : "否")}\t说明={errDisplay}\t直流稳定段最大电压(V)={(r.DCStableMaxVoltage.HasValue ? r.DCStableMaxVoltage.Value.ToString(CultureInfo.InvariantCulture) : "NULL")}\t过程串长度={r.Recordstr?.Length ?? 0}");
+                    $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}\t【会话结束】会话ID={sessionId}\t采信原码={r.TerminalStatus ?? "无"}\t成功={(r.Success ? "是" : "否")}\t说明={errDisplay}\t直流稳定段最大电压(V)={(r.DCStableMaxVoltage.HasValue ? r.DCStableMaxVoltage.Value.ToString(CultureInfo.InvariantCulture) : "NULL")}\t过程串长度={r.Recordstr?.Length ?? 0}");
                 return r;
             }
             finally
@@ -1537,13 +1579,13 @@ namespace BusbarCompressionSystem.ViewModel
         /// 1. 从PLC读取产品编码（格式：SN;WOCODE），解析出SN和工单号
         /// 2. 重置三个相机的完成标志位
         /// 3. 同时触发三个相机执行拍照
-        /// 4. 轮询等待三个相机全部完成（超时时间约3秒，每200ms检查一次，最多15次）
+        /// 4. 轮询等待三个相机全部完成（超时时间约3秒，每200ms检查一次，最多17次）
         /// 5. 根据拍照结果更新数据库记录，并创建内存中的产品过程记录
-        /// 6. 向PLC写入完成信号：1=成功，2=超时失败
+        /// 6. 产品身份有效时完成握手，拍照超时保留失败证据并继续到 CHECK1。
         /// 
         /// PLC交互地址：
         /// - 读取：D{AddressSN} - 产品编码字符串
-        /// - 写入：D{AddressStart+3} - 拍照完成状态（1=OK, 2=NG）
+        /// - 写入：D{AddressStart+3} - 前检握手（1=流程完成，2=产品身份无效）
         /// </remarks>
         public void TakePhoto1Process()
         {
@@ -1605,14 +1647,32 @@ namespace BusbarCompressionSystem.ViewModel
                 return;
             }
 
-            DataModel.Processmodel.TakePhotoTestModel.Productinfo = new Model.Record.Productinfo()
-            {
-                SN = sn,
-                WOCODE = wocode,
-                PartNOID = DataModel.Processmodel.PartNOID
-            };
+            var product = new Model.Record.Productinfo { SN = sn, WOCODE = wocode, PartNOID = DataModel.Processmodel.PartNOID };
+            DataModel.Processmodel.TakePhotoTestModel.Productinfo = product;
             writeLog($"[拍照留底] 产品编码读取成功: SN={sn}, WOCODE={wocode}");
 
+            bool captured = false;
+            try
+            {
+                captured = CapturePrecheckImages();
+            }
+            catch (Exception ex)
+            {
+                writeLog($"[拍照留底] SN={sn}，相机触发或回调异常：{ex.Message}", true);
+            }
+
+            bool saved = sqlite.UpdateTakePhoto1(wocode, product.PartNOID, sn, captured);
+            if (!saved || !captured)
+                writeLog($"[拍照留底] SN={sn}，三相机回图={captured}，拍照结果写入={saved}，继续至CHECK1综合分流", true);
+            AddPrecheckRecord(product, captured);
+            if (!PLC_write((DataModel.Settingmodel.AddressStart + 3).ToString(), 1))
+                writePlcError($"[前检握手失败] SN={sn}，三相机回图={captured}，写完成信号失败");
+        }
+
+        /// <summary>前检触发三台相机，保留现场 17 次、每次 200 ms 的回图等待窗口。</summary>
+        /// <returns>三台相机均完成回调时为 true；超时记录缺图相机，由调用方继续本轮电测。</returns>
+        private bool CapturePrecheckImages()
+        {
             // 开始拍照前，先清零三个相机的完成标志位；各相机在收到图片回调时会把 finished=true
             DataModel.Settingmodel.camedata1.CameraModel.finished = false;
             DataModel.Settingmodel.camedata2.CameraModel.finished = false;
@@ -1623,62 +1683,18 @@ namespace BusbarCompressionSystem.ViewModel
             DataModel.Settingmodel.camedata2.CameraModel.camera.bnTriggerExec_Click();
             DataModel.Settingmodel.camedata3.CameraModel.camera.bnTriggerExec_Click();
 
-            int i = 0;
-            while (true)
+            for (int attempt = 0; attempt < 17; attempt++)
             {
                 Thread.Sleep(200);
-                if ((DataModel.Settingmodel.camedata1.CameraModel.finished
-                & DataModel.Settingmodel.camedata2.CameraModel.finished
-                & DataModel.Settingmodel.camedata3.CameraModel.finished
-                ))
-                {
-                    bool updateResult = SQLITEDATABASE.sqlite.UpdateTakePhoto1(
-                        DataModel.Processmodel.TakePhotoTestModel.Productinfo.WOCODE,
-                        DataModel.Processmodel.TakePhotoTestModel.Productinfo.PartNOID,
-                         DataModel.Processmodel.TakePhotoTestModel.Productinfo.SN, true);
-                    if (!updateResult)
-                    {
-                        writeLog($"[拍照留底] ⚠ UpdateTakePhoto1更新true失败! SN={DataModel.Processmodel.TakePhotoTestModel.Productinfo.SN}", true);
-                    }
-                    newline(true);
-                    PLC_write((DataModel.Settingmodel.AddressStart + 3).ToString(), 1);
-                    break;
-                }
-                if (i++ > 15)
-                {
-                    #region 超时未完成拍照
-
-                    if (!DataModel.Settingmodel.camedata1.CameraModel.finished)
-                    {
-                        writeLog("相机1拍照超时");
-                    }
-
-                    if (!DataModel.Settingmodel.camedata2.CameraModel.finished)
-                    {
-                        writeLog("相机2拍照超时");
-                    }
-
-                    if (!DataModel.Settingmodel.camedata3.CameraModel.finished)
-                    {
-                        writeLog("相机3拍照超时");
-                    }
-                    bool updateResult = SQLITEDATABASE.sqlite.UpdateTakePhoto1(
-                        DataModel.Processmodel.TakePhotoTestModel.Productinfo.WOCODE,
-                        DataModel.Processmodel.TakePhotoTestModel.Productinfo.PartNOID,
-                         DataModel.Processmodel.TakePhotoTestModel.Productinfo.SN, false);
-                    if (!updateResult)
-                    {
-                        writeLog($"[拍照留底] ⚠ UpdateTakePhoto1更新false(超时或者异常)失败! SN={DataModel.Processmodel.TakePhotoTestModel.Productinfo.SN}", true);
-                    }
-                    newline(false);
-
-                    PLC_write((DataModel.Settingmodel.AddressStart + 3).ToString(), 2);
-
-                    break;
-                    #endregion
-                }
-
+                if (DataModel.Settingmodel.camedata1.CameraModel.finished
+                    && DataModel.Settingmodel.camedata2.CameraModel.finished
+                    && DataModel.Settingmodel.camedata3.CameraModel.finished)
+                    return true;
             }
+            if (!DataModel.Settingmodel.camedata1.CameraModel.finished) writeLog("相机1拍照超时");
+            if (!DataModel.Settingmodel.camedata2.CameraModel.finished) writeLog("相机2拍照超时");
+            if (!DataModel.Settingmodel.camedata3.CameraModel.finished) writeLog("相机3拍照超时");
+            return false;
         }
 
         /// <summary>
@@ -1688,7 +1704,8 @@ namespace BusbarCompressionSystem.ViewModel
         /// - 后续耐压、压力、AOI 等过程都会通过 SN 在该集合中找到对应记录并补充数据，
         /// </summary>
         /// <param name="takephoto1">拍照留底是否成功</param>
-        private void newline(bool takephoto1)
+        /// <param name="product">本次触发时已确认的产品身份，供后续异步界面更新使用。</param>
+        private void AddPrecheckRecord(Model.Record.Productinfo product, bool takephoto1)
         {
             try
             {
@@ -1696,7 +1713,7 @@ namespace BusbarCompressionSystem.ViewModel
                 {
                     StationCode = DataModel.Settingmodel.SETTING_DATA.StationCode,
                     EQUIPMENTID = DataModel.Settingmodel.SETTING_DATA.MachineID,
-                    Productinfo = DataModel.Processmodel.TakePhotoTestModel.Productinfo,
+                    Productinfo = product,
                     TakePhoto1 = takephoto1
                 };
                 ResetAoiInspectionOverallResult(p.Productinfo?.SN);
@@ -1705,7 +1722,7 @@ namespace BusbarCompressionSystem.ViewModel
                     DataModel.Recordmodel.ProductInfoRecords.Insert(0, p);
                 }));
             }
-            catch (Exception ex) { }
+            catch (Exception ex) { writeLog($"[拍照留底] SN={product.SN}，记录显示失败：{ex.Message}", true); }
         }
 
 
@@ -1908,15 +1925,26 @@ namespace BusbarCompressionSystem.ViewModel
         }
 
         /// <summary>
-        /// 将标准产线参数下发失败记录为本轮电测通信异常，供 CHECK1/CHECK2 按「电测通讯异常（待复测）」分流报工，并写入 MES 过程数据识别。
+        /// 将标准产线「参数下发失败 / 参数回读失败」记录为本轮耐压参数异常，供 CHECK1/CHECK2 判为
+        /// <b>NG3 低风险（可复测）</b>，并写入 MES 过程数据供识别。
+        /// <para>
+        /// <b>口径依据（客户决策 2-b）：</b>「通讯异常」指产品<b>已经测过</b>、只是结果不可信 → 高风险不可复测；
+        /// 「参数下发失败 / 参数回读失败」指产品<b>还没测</b> → 低风险可复测（13 项不良里的第 11、12 项）。
+        /// 因此这里写出的 TVInfo 是「参数下发失败」/「参数回读失败」，<b>不再带「通信异常：」前缀</b>，
+        /// 否则会被 <see cref="TvStatusTranslator.IsCommunicationFailure"/> 命中而误判成 NG2 永久锁死产品。
+        /// </para>
         /// 本方法只补齐当前产品的失败追溯记录，不启动耐压测试、不改变PLC工位握手和值守分流。
         /// 双Y运行态继续由工位会话和测试记录ID管理，不进入标准产线占位行更新路径。
+        /// <para>
+        /// 方法名沿用历史的 <c>...CommunicationFailure</c>（改名会牵动 6 个调用点，且与现场日志检索口径无关），
+        /// 语义已按上述口径修正，请勿据方法名判断等级。
+        /// </para>
         /// </summary>
         /// <param name="stationIndex">耐压工位序号，1、2、3分别对应本站产品码和阻值PLC地址。</param>
         /// <param name="stationLabel">操作日志中的耐压工位名称，例如“耐压1”。</param>
         /// <param name="testType">参数下发模式，值为ACW或DCW，用于SQLite模式前缀和界面行定位。</param>
-        /// <param name="meterId">当前工位耐压仪编号，随通信异常过程记录上传MES。</param>
-        /// <param name="downloadError">五次参数下发最终失败说明，写入设备异常追踪日志。</param>
+        /// <param name="meterId">当前工位耐压仪编号，随参数异常过程记录上传MES。</param>
+        /// <param name="downloadError">五轮参数下发最终失败说明，写入设备异常追踪日志，并据此区分下发/回读失败。</param>
         private void PersistTvParameterDownloadCommunicationFailure(
             int stationIndex,
             string stationLabel,
@@ -1943,9 +1971,16 @@ namespace BusbarCompressionSystem.ViewModel
             string partnoid = DataModel.Processmodel.PartNOID;
             float res = PLC_ReadFloat(DataModel.Settingmodel.AddressRes + (stationIndex - 1) * 2);
             bool isAcw = string.Equals(testType, "ACW", StringComparison.OrdinalIgnoreCase);
-            string tvInfo = TvStatusTranslator.AddTestModePrefix(
-                $"{TvStatusTranslator.CommunicationFailureStatus}：参数下发失败",
-                isAcw);
+
+            // 区分「下发失败」与「回读失败」：AT9620 的参数校验回读失败会在 Error 里带「回读」字样
+            // （如 "参数回读未返回结果"、"测试工艺参数不一致或回读失败"、"参数回读第2/5次重连失败"）。
+            bool isReadbackFailure = !string.IsNullOrEmpty(downloadError)
+                && downloadError.IndexOf("回读", StringComparison.Ordinal) >= 0;
+            string parameterFailureStatus = isReadbackFailure
+                ? TvStatusTranslator.ParameterReadbackFailureStatus
+                : TvStatusTranslator.ParameterDownloadFailureStatus;
+
+            string tvInfo = TvStatusTranslator.AddTestModePrefix(parameterFailureStatus, isAcw);
 
             bool isSecondTest = CheckIsSecondTest(wocode, partnoid, sn, isAcw, testType);
             bool saved = isSecondTest
@@ -1959,16 +1994,16 @@ namespace BusbarCompressionSystem.ViewModel
             if (saved)
             {
                 updatetv(sn, res, 0, false, 0, tvInfo, meterId, testType, wocode, partnoid);
-                writeLog($"[{stationLabel}-{testType}] 参数下发失败已记录为电测通讯异常，SN={sn}，CHECK1按NG3待复测处理", true);
+                writeLog($"[{stationLabel}-{testType}] {parameterFailureStatus}已记录为「{parameterFailureStatus}」{NgRiskLevel.LowProtocol} 低风险（客户决策2-b：产品尚未测试，可重测），SN={sn}", true);
             }
             else
             {
-                writeLog($"[{stationLabel}-{testType}] 参数下发失败记录写入SQLite失败，SN={sn}，原因={downloadError}", true);
+                writeLog($"[{stationLabel}-{testType}] {parameterFailureStatus}记录写入SQLite失败，SN={sn}，原因={downloadError}", true);
             }
 
             sqlite.WriteErrorLog(
-                "[耐压通讯异常]参数下发失败",
-                $"工位={stationLabel}, 模式={testType}, 仪器={meterId}, SQLite写入={(saved ? "成功" : "失败")}, 原因={downloadError}",
+                $"[耐压参数异常]{parameterFailureStatus}",
+                $"工位={stationLabel}, 模式={testType}, 仪器={meterId}, 类别={(isReadbackFailure ? "回读失败" : "下发失败")}, SQLite写入={(saved ? "成功" : "失败")}, 原因={downloadError}",
                 sn,
                 wocode);
         }
@@ -2116,7 +2151,7 @@ namespace BusbarCompressionSystem.ViewModel
         /// </remarks>
         public void TV1Process_ACW()
         {
-            if (TrySkipStandardDualTestSecondStep(1, "耐压1", "ACW"))
+            if (SkipWithstandBeforeSetup(1) || TrySkipStandardDualTestSecondStep(1, "耐压1", "ACW"))
             {
                 return;
             }
@@ -2173,7 +2208,7 @@ namespace BusbarCompressionSystem.ViewModel
         /// </remarks>
         public void TV1Process_DCW()
         {
-            if (TrySkipStandardDualTestSecondStep(1, "耐压1", "DCW"))
+            if (SkipWithstandBeforeSetup(1) || TrySkipStandardDualTestSecondStep(1, "耐压1", "DCW"))
             {
                 return;
             }
@@ -2245,13 +2280,7 @@ namespace BusbarCompressionSystem.ViewModel
                 return;
             }
 
-            if (IsFirstElectricalEntryTest(testType)
-                && !RecordRetestEntry(ElectricalRetestScope, testType, snCode, woCode, DataModel.Processmodel.PartNOID))
-            {
-                WriteTvOkSignalForIrEnable(1, false);
-                PLC_write((DataModel.Settingmodel.AddressStart + 7).ToString(), (UInt16)2);
-                return;
-            }
+            if (!CanStartWithstand(1, testType, snCode, woCode)) return;
 
             float res = PLC_ReadFloat(DataModel.Settingmodel.AddressRes);
             DataModel.Processmodel.TVTestTestModel1.Res = res;
@@ -2284,10 +2313,7 @@ namespace BusbarCompressionSystem.ViewModel
 
             // 获取翻译后的状态并添加测试模式前缀
             bool isACW = testType == "ACW";
-            var localizedTvInfo1 = BuildPersistedTvStatus(
-                r,
-                DataModel.Processmodel.TVTestTestModel1.TVInfo,
-                isACW);
+            var localizedTvInfo1 = TvArchive.BuildTvInfo(r, isACW);
             DataModel.Processmodel.TVTestTestModel1.TVInfo = localizedTvInfo1;
 
             string wocode = DataModel.Processmodel.TVTestTestModel1.Productinfo.WOCODE;
@@ -2322,7 +2348,7 @@ namespace BusbarCompressionSystem.ViewModel
                         DataModel.Processmodel.TVTestTestModel1.TVMaxCurrent,
                         localizedTvInfo1,
                         DataModel.Settingmodel.SETTING_DATA.TVMeterID1,
-                        r.DCStableMaxVoltage);
+                        r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus);
                     writeLog($"[耐压1-{testType}] 双测模式第二次测试，插入新记录");
                 }
                 else
@@ -2334,7 +2360,7 @@ namespace BusbarCompressionSystem.ViewModel
                         DataModel.Processmodel.TVTestTestModel1.TVMaxCurrent,
                         localizedTvInfo1,
                         DataModel.Settingmodel.SETTING_DATA.TVMeterID1,
-                        r.DCStableMaxVoltage);
+                        r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus);
                 }
 
                 updatetv(sn, res,
@@ -2344,7 +2370,7 @@ namespace BusbarCompressionSystem.ViewModel
                     localizedTvInfo1,
                     DataModel.Settingmodel.SETTING_DATA.TVMeterID1,
                     testType,
-                    dcStableMaxVoltage: r.DCStableMaxVoltage);
+                    dcStableMaxVoltage: r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus);
             }
             
             if (!updateTvResult)
@@ -2459,6 +2485,7 @@ namespace BusbarCompressionSystem.ViewModel
                 writePlcError($"[PLC数据异常]TV1-产品编码格式错误 | 原始值=[{s}], 分段数={ss.Length}, PLC地址=D{DataModel.Settingmodel.AddressSN + 25}");
             }
 
+            if (ss.Length != 2 || SkipWithstandForPhoto(1, ss[0].Trim(), ss[1].Trim())) return;
             float res = PLC_ReadFloat(DataModel.Settingmodel.AddressRes);
             DataModel.Processmodel.TVTestTestModel1.Res = res;
 
@@ -2477,10 +2504,7 @@ namespace BusbarCompressionSystem.ViewModel
                 return;
             }
 
-            var localizedTvInfo1 = BuildPersistedTvStatus(
-                r,
-                DataModel.Processmodel.TVTestTestModel1.TVInfo,
-                DataModel.Processmodel.CurrentTV1TestModeDisplay == "ACW");
+            var localizedTvInfo1 = TvArchive.BuildTvInfo(r, DataModel.Processmodel.CurrentTV1TestModeDisplay == "ACW");
             DataModel.Processmodel.TVTestTestModel1.TVInfo = localizedTvInfo1;
 
             bool updateTvResult = sqlite.UpdateTV(DataModel.Processmodel.TVTestTestModel1.Productinfo.WOCODE,
@@ -2492,7 +2516,7 @@ namespace BusbarCompressionSystem.ViewModel
                 DataModel.Processmodel.TVTestTestModel1.TVMaxCurrent,
                 localizedTvInfo1,
                 DataModel.Settingmodel.SETTING_DATA.TVMeterID1
-                , r.DCStableMaxVoltage
+                , r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus
                 );
             if (!updateTvResult)
             {
@@ -2507,7 +2531,7 @@ namespace BusbarCompressionSystem.ViewModel
                 localizedTvInfo1,
                 DataModel.Settingmodel.SETTING_DATA.TVMeterID1,
                 DataModel.Processmodel.CurrentTV1TestModeDisplay
-                , dcStableMaxVoltage: r.DCStableMaxVoltage
+                , dcStableMaxVoltage: r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus
                 );
 
             //if (r.Success)
@@ -2540,7 +2564,7 @@ namespace BusbarCompressionSystem.ViewModel
         /// </remarks>
         public void TV2Process_ACW()
         {
-            if (TrySkipStandardDualTestSecondStep(2, "耐压2", "ACW"))
+            if (SkipWithstandBeforeSetup(2) || TrySkipStandardDualTestSecondStep(2, "耐压2", "ACW"))
             {
                 return;
             }
@@ -2597,7 +2621,7 @@ namespace BusbarCompressionSystem.ViewModel
         /// </remarks>
         public void TV2Process_DCW()
         {
-            if (TrySkipStandardDualTestSecondStep(2, "耐压2", "DCW"))
+            if (SkipWithstandBeforeSetup(2) || TrySkipStandardDualTestSecondStep(2, "耐压2", "DCW"))
             {
                 return;
             }
@@ -2669,13 +2693,7 @@ namespace BusbarCompressionSystem.ViewModel
                 return;
             }
 
-            if (IsFirstElectricalEntryTest(testType)
-                && !RecordRetestEntry(ElectricalRetestScope, testType, snCode, woCode, DataModel.Processmodel.PartNOID))
-            {
-                WriteTvOkSignalForIrEnable(2, false);
-                PLC_write((DataModel.Settingmodel.AddressStart + 9).ToString(), (UInt16)2);
-                return;
-            }
+            if (!CanStartWithstand(2, testType, snCode, woCode)) return;
 
             float res = PLC_ReadFloat(DataModel.Settingmodel.AddressRes + 1 * 2);
             DataModel.Processmodel.TVTestTestModel2.Res = res;
@@ -2708,10 +2726,7 @@ namespace BusbarCompressionSystem.ViewModel
 
             // 获取翻译后的状态并添加测试模式前缀
             bool isACW = testType == "ACW";
-            var localizedTvInfo2 = BuildPersistedTvStatus(
-                r,
-                DataModel.Processmodel.TVTestTestModel2.TVInfo,
-                isACW);
+            var localizedTvInfo2 = TvArchive.BuildTvInfo(r, isACW);
             DataModel.Processmodel.TVTestTestModel2.TVInfo = localizedTvInfo2;
 
             string wocode = DataModel.Processmodel.TVTestTestModel2.Productinfo.WOCODE;
@@ -2746,7 +2761,7 @@ namespace BusbarCompressionSystem.ViewModel
                         DataModel.Processmodel.TVTestTestModel2.TVMaxCurrent,
                         localizedTvInfo2,
                         DataModel.Settingmodel.SETTING_DATA.TVMeterID2,
-                        r.DCStableMaxVoltage);
+                        r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus);
                     writeLog($"[耐压2-{testType}] 双测模式第二次测试，插入新记录");
                 }
                 else
@@ -2758,7 +2773,7 @@ namespace BusbarCompressionSystem.ViewModel
                         DataModel.Processmodel.TVTestTestModel2.TVMaxCurrent,
                         localizedTvInfo2,
                         DataModel.Settingmodel.SETTING_DATA.TVMeterID2,
-                        r.DCStableMaxVoltage);
+                        r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus);
                 }
 
                 updatetv(sn, res,
@@ -2768,7 +2783,7 @@ namespace BusbarCompressionSystem.ViewModel
                     localizedTvInfo2,
                     DataModel.Settingmodel.SETTING_DATA.TVMeterID2,
                     testType,
-                    dcStableMaxVoltage: r.DCStableMaxVoltage);
+                    dcStableMaxVoltage: r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus);
             }
             
             if (!updateTvResult)
@@ -2822,6 +2837,7 @@ namespace BusbarCompressionSystem.ViewModel
                 writePlcError($"[PLC数据异常]TV2-产品编码格式错误 | 原始值=[{s}], 分段数={ss.Length}, PLC地址=D{DataModel.Settingmodel.AddressSN + 25 * 2}");
             }
 
+            if (ss.Length != 2 || SkipWithstandForPhoto(2, ss[0].Trim(), ss[1].Trim())) return;
             float res = PLC_ReadFloat(DataModel.Settingmodel.AddressRes + 1 * 2);
             DataModel.Processmodel.TVTestTestModel2.Res = res;
 
@@ -2838,10 +2854,7 @@ namespace BusbarCompressionSystem.ViewModel
                 return;
             }
 
-            var localizedTvInfo2 = BuildPersistedTvStatus(
-                r,
-                DataModel.Processmodel.TVTestTestModel2.TVInfo,
-                DataModel.Processmodel.CurrentTV2TestModeDisplay == "ACW");
+            var localizedTvInfo2 = TvArchive.BuildTvInfo(r, DataModel.Processmodel.CurrentTV2TestModeDisplay == "ACW");
             DataModel.Processmodel.TVTestTestModel2.TVInfo = localizedTvInfo2;
 
             bool updateTvResult = sqlite.UpdateTV(DataModel.Processmodel.TVTestTestModel2.Productinfo.WOCODE,
@@ -2853,7 +2866,7 @@ namespace BusbarCompressionSystem.ViewModel
                DataModel.Processmodel.TVTestTestModel2.TVMaxCurrent,
                localizedTvInfo2,
                DataModel.Settingmodel.SETTING_DATA.TVMeterID2
-               , r.DCStableMaxVoltage
+               , r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus
                );
             if (!updateTvResult)
             {
@@ -2867,7 +2880,7 @@ namespace BusbarCompressionSystem.ViewModel
                 localizedTvInfo2,
                 DataModel.Settingmodel.SETTING_DATA.TVMeterID2,
                 DataModel.Processmodel.CurrentTV2TestModeDisplay
-                , dcStableMaxVoltage: r.DCStableMaxVoltage
+                , dcStableMaxVoltage: r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus
 
                 );
 
@@ -2898,7 +2911,7 @@ namespace BusbarCompressionSystem.ViewModel
         /// </summary>
         public void TV3Process_ACW()
         {
-            if (TrySkipStandardDualTestSecondStep(3, "耐压3", "ACW"))
+            if (SkipWithstandBeforeSetup(3) || TrySkipStandardDualTestSecondStep(3, "耐压3", "ACW"))
             {
                 return;
             }
@@ -2949,7 +2962,7 @@ namespace BusbarCompressionSystem.ViewModel
         /// </summary>
         public void TV3Process_DCW()
         {
-            if (TrySkipStandardDualTestSecondStep(3, "耐压3", "DCW"))
+            if (SkipWithstandBeforeSetup(3) || TrySkipStandardDualTestSecondStep(3, "耐压3", "DCW"))
             {
                 return;
             }
@@ -3016,12 +3029,7 @@ namespace BusbarCompressionSystem.ViewModel
                 return;
             }
 
-            if (IsFirstElectricalEntryTest(testType)
-                && !RecordRetestEntry(ElectricalRetestScope, testType, snCode, woCode, DataModel.Processmodel.PartNOID))
-            {
-                PLC_write((DataModel.Settingmodel.AddressStart + 11).ToString(), (UInt16)2);
-                return;
-            }
+            if (!CanStartWithstand(3, testType, snCode, woCode)) return;
 
             float res = PLC_ReadFloat(DataModel.Settingmodel.AddressRes + 2 * 2);
             DataModel.Processmodel.TVTestTestModel3.Res = res;
@@ -3049,10 +3057,7 @@ namespace BusbarCompressionSystem.ViewModel
             }
 
             bool isACW = testType == "ACW";
-            var localizedTvInfo3 = BuildPersistedTvStatus(
-                r,
-                DataModel.Processmodel.TVTestTestModel3.TVInfo,
-                isACW);
+            var localizedTvInfo3 = TvArchive.BuildTvInfo(r, isACW);
             DataModel.Processmodel.TVTestTestModel3.TVInfo = localizedTvInfo3;
 
             string wocode = DataModel.Processmodel.TVTestTestModel3.Productinfo.WOCODE;
@@ -3073,7 +3078,7 @@ namespace BusbarCompressionSystem.ViewModel
                     DataModel.Processmodel.TVTestTestModel3.TVMaxCurrent,
                     localizedTvInfo3,
                     DataModel.Settingmodel.SETTING_DATA.TVMeterID3,
-                    r.DCStableMaxVoltage);
+                    r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus);
                 writeLog($"[耐压3-{testType}] 双测模式第二次测试，插入新记录");
             }
             else
@@ -3085,7 +3090,7 @@ namespace BusbarCompressionSystem.ViewModel
                     DataModel.Processmodel.TVTestTestModel3.TVMaxCurrent,
                     localizedTvInfo3,
                     DataModel.Settingmodel.SETTING_DATA.TVMeterID3,
-                    r.DCStableMaxVoltage);
+                    r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus);
             }
 
             if (!updateTvResult)
@@ -3101,7 +3106,7 @@ namespace BusbarCompressionSystem.ViewModel
                 localizedTvInfo3,
                 DataModel.Settingmodel.SETTING_DATA.TVMeterID3,
                 testType,
-                dcStableMaxVoltage: r.DCStableMaxVoltage);
+                dcStableMaxVoltage: r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus);
 
             if (!r.Success)
             {
@@ -3165,6 +3170,7 @@ namespace BusbarCompressionSystem.ViewModel
             string wocode = string.Empty;
             string partnoid = DataModel.Processmodel.PartNOID;
             bool irSuccess = false;
+            bool photoSkipped = false;
 
             try
             {
@@ -3191,8 +3197,16 @@ namespace BusbarCompressionSystem.ViewModel
                     return;
                 }
 
+                if (!IsDualYElectricalTestModeActive() && !IsInspectionSn(sn)
+                    && !sqlite.HasPassedPrecheck(wocode, partnoid, sn))
+                {
+                    photoSkipped = true;
+                    writeLog($"[IR测试] SN={sn}，前检拍照未通过，跳过绝缘测试", false);
+                    return;
+                }
+
                 if (IsFirstElectricalEntryTest("IR")
-                    && !RecordRetestEntry(ElectricalRetestScope, "IR", sn, wocode, partnoid))
+                    && RecordRetestEntry(ElectricalRetestScope, "IR", sn, wocode, partnoid) != sqlite.EntryDecision.Allowed)
                 {
                     return;
                 }
@@ -3293,10 +3307,10 @@ namespace BusbarCompressionSystem.ViewModel
             finally
             {
                 // 8) PLC回写 D1015: 1=OK, 2=NG。无论中途异常与否都回写，避免PLC卡流程。
-                bool plcWriteOk = PLC_write(DataModel.Settingmodel.IRResultAddress.ToString(), (UInt16)(irSuccess ? 1 : 2));
+                bool plcWriteOk = PLC_write(DataModel.Settingmodel.IRResultAddress.ToString(), (UInt16)(irSuccess || photoSkipped ? 1 : 2));
                 if (!plcWriteOk)
                 {
-                    writeLog($"[IR测试] ⚠ PLC结果回写失败 D{DataModel.Settingmodel.IRResultAddress}={(irSuccess ? 1 : 2)}, SN={sn}", true);
+                    writeLog($"[IR测试] ⚠ PLC结果回写失败 D{DataModel.Settingmodel.IRResultAddress}={(irSuccess || photoSkipped ? 1 : 2)}, SN={sn}", true);
                 }
             }
         }
@@ -3488,8 +3502,19 @@ namespace BusbarCompressionSystem.ViewModel
         /// - IR 这类独立电测工位可能没有前序拍照占位行，因此允许调用方传入工单/料号创建最小显示行。
         /// </summary>
         /// <param name="SN">产品序列号，用于在集合中定位记录。</param>
+        /// <param name="res">本轮阻值，按工艺阻值单位显示。</param>
+        /// <param name="maxvoltage">耐压峰值（V），IR 行沿用绝缘阻值口径。</param>
+        /// <param name="result">仪器最终合格标志。</param>
+        /// <param name="maxcurrent">仪器本轮最大电流，按当前模式显示。</param>
+        /// <param name="tvinfo">带测试模式的状态显示文本。</param>
+        /// <param name="tvmeterid">追溯使用的仪器编号。</param>
+        /// <param name="testMode">区分同一产品的 ACW、DCW 及 IR 记录。</param>
+        /// <param name="fallbackWocode">缺少前序显示行时采用的工单。</param>
+        /// <param name="fallbackPartnoid">缺少前序显示行时采用的料号。</param>
+        /// <param name="dcStableMaxVoltage">直流保压稳定段最大电压（V），无有效值时为空。</param>
+        /// <param name="terminalStatus">点检判级使用的最终耐压原码，测前失败及 IR 传空。</param>
         private void updatetv(string SN, float res, float maxvoltage, bool result, float maxcurrent, string tvinfo, string tvmeterid, string testMode,
-                              string fallbackWocode = null, string fallbackPartnoid = null, float? dcStableMaxVoltage = null)
+                              string fallbackWocode = null, string fallbackPartnoid = null, float? dcStableMaxVoltage = null, string terminalStatus = null)
         {
             App.Current.Dispatcher.BeginInvoke(new Action(() =>
             {
@@ -3600,6 +3625,7 @@ namespace BusbarCompressionSystem.ViewModel
                         target.DCStableMaxVoltage = dcStableMaxVoltage;
                         target.TVMaxCurrent = maxcurrent;
                         target.TVResult = result;
+                        target.TerminalStatus = terminalStatus;
                         target.TVInfo = tvinfo;
                         target.TVMeterID = tvmeterid;
                         target.DateTime = DateTime.Now;

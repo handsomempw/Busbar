@@ -81,7 +81,9 @@ namespace TcpServerHelper
 
         /// <summary>
         /// 发送上位机判定结果到机器人控制器，并在独立通信日志记录发送成败。
-        /// 该方法服务 CHECK1/CHECK2 的 OK、NG1、NG2、NG3、NG4 回包，发送失败时会触发掉线事件供上层业务告警。
+        /// CHECK1/CHECK2 回包包括 OK、NG1 拍照、NG2 高风险、NG3 低风险、NG4 视觉。
+        /// 注意：本方法<b>直接写 ASCII 字节、不追加任何结束符</b>，机器人侧必须按已知指令集合做精确匹配。
+        /// 发送失败时会触发掉线事件供上层业务告警。
         /// </summary>
         /// <param name="msg">发送给机器人控制器的业务回包。</param>
         public void SendMessage(string msg)

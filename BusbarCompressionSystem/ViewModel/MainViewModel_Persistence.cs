@@ -312,7 +312,9 @@ namespace BusbarCompressionSystem.ViewModel
         /// <summary>
         /// 加载耐压状态映射配置，并同步到 AT9620 已知结束态白名单。
         /// 文件路径：配置/耐压状态映射.xml；Map 的 Code 同时驱动中文翻译与仪器收工判定。
-        /// 格式：&lt;StatusMappings&gt;&lt;Map Code="状态代码" Display="中文描述" /&gt;&lt;/StatusMappings&gt;
+        /// 可选属性 RiskLevel（NG2 / NG3）与 FailureCode 决定该结束码的风险等级与不良项目代码；
+        /// 缺省等级按仪器基线处理，未知扩展码无业务映射时按 NG2 并记录告警。
+        /// 格式：&lt;StatusMappings&gt;&lt;Map Code="状态代码" Display="中文描述" RiskLevel=NG2 或 NG3 FailureCode="不良项目代码" /&gt;&lt;/StatusMappings&gt;
         /// </summary>
         private void LoadTvStatusMappings()
         {
@@ -338,6 +340,11 @@ namespace BusbarCompressionSystem.ViewModel
                     if (TvStatusTranslator.LoadFromXml(xmlPath, out string loadError))
                     {
                         writeLog($"已加载耐压状态映射配置: {xmlPath}");
+                        // 成功返回但带告警：缺省 RiskLevel / FailureCode 的码会在此逐条打印（不做启动自检）
+                        if (!string.IsNullOrEmpty(loadError))
+                        {
+                            writeLog($"[耐压状态映射] 配置缺省告警：{loadError}", true);
+                        }
                     }
                     else
                     {
@@ -512,25 +519,6 @@ namespace BusbarCompressionSystem.ViewModel
             return TvStatusTranslator.Translate(status);
         }
 
-        /// <summary>
-        /// 生成耐压结果的本地追溯状态。
-        /// 仪器收到已知结束态时沿用状态映射；通信、参数回读、采样或超时异常使用固定“通信异常”标记，
-        /// 让 CHECK 阶段区分“仪器正常测试得到 NG”和“本轮没有形成仪器结果”。
-        /// 标准 CHECK1 可将明确通信异常归入 NG3 待复测；CHECK2 与其它流程继续执行各自现有报工门禁。
-        /// </summary>
-        /// <param name="result">AT9620 本轮 Start 返回值，包含可信结束态标记。</param>
-        /// <param name="rawStatus">本轮仪器状态原文，用于正常结束态翻译。</param>
-        /// <param name="isAcw">true 表示 ACW，false 表示 DCW；用于写入模式前缀。</param>
-        /// <returns>带 ACW/DCW 前缀的本地追溯状态。</returns>
-        private static string BuildPersistedTvStatus(global::AT9620.Result result, string rawStatus, bool isAcw)
-        {
-            bool hasTrustedTerminalStatus = (result != null && result.Success)
-                || TvStatusTranslator.IsTrustedTerminalStatus(rawStatus);
-            string status = !hasTrustedTerminalStatus
-                ? TvStatusTranslator.CommunicationFailureStatus
-                : TvStatusTranslator.Translate(rawStatus);
-            return TvStatusTranslator.AddTestModePrefix(status, isAcw);
-        }
         #endregion
 
         #endregion

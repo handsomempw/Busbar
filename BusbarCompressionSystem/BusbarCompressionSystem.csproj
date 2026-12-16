@@ -179,6 +179,12 @@
     <Compile Include="Utils\DynamicPasswordAuditLogger.cs" />
     <Compile Include="Utils\DualYDeploymentBootstrap.cs" />
     <Compile Include="Utils\ElectricalParameterMapper.cs" />
+    <Compile Include="Utils\TvArchive.cs" />
+    <Compile Include="Utils\NgStationRouting.cs" />
+    <Compile Include="Utils\NgFailureClassifier.cs" />
+    <Compile Include="Utils\NgFailureCodes.cs" />
+    <Compile Include="Utils\NgRiskLevel.cs" />
+    <Compile Include="Utils\NgStatusRuleTable.cs" />
     <Compile Include="Utils\ShutdownWatchdog.cs" />
     <Compile Include="Utils\TvStatusTranslator.cs" />
     <Compile Include="SettingForm.xaml.cs">
@@ -191,6 +197,7 @@
     <Compile Include="ViewModel\MainViewModel_LocatorCorrection.cs" />
     <Compile Include="ViewModel\MainViewModel_FaraVision.cs" />
     <Compile Include="ViewModel\MainViewModel_Logging.cs" />
+    <Compile Include="ViewModel\MainViewModel_NgJudgement.cs" />
     <Compile Include="ViewModel\MainViewModel_Persistence.cs" />
     <Compile Include="ViewModel\MainViewModel_Plc.cs" />
     <Compile Include="ViewModel\MainViewModel_ReportFailBlock.cs" />
@@ -371,6 +378,9 @@
     <Error Condition="!Exists('..\packages\PropertyChanged.Fody.4.1.0\build\PropertyChanged.Fody.props')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\PropertyChanged.Fody.4.1.0\build\PropertyChanged.Fody.props'))" />
   </Target>
   <!-- 复制SQLite.Interop.dll到输出目录（64位） -->
+  <Target Name="SeedWorkOrderTemplate" AfterTargets="Build" Condition="!Exists('$(OutDir)数据库\default.db')">
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\..\database-migrations\default.db" DestinationFolder="$(OutDir)数据库" />
+  </Target>
   <Target Name="CopySQLiteInteropFiles" AfterTargets="Build">
     <Copy SourceFiles="..\packages\Stub.System.Data.SQLite.Core.NetFramework.1.0.119.0\build\net46\x64\SQLite.Interop.dll" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>
