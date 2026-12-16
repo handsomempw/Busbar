@@ -1,0 +1,15 @@
+<?xml version='1.0' encoding='utf-8'?>
+<StatusMappings>
+  <Map Code="PASS" Display="测试合格" RiskLevel="" FailureCode="" />
+  <Map Code="SHORT" Display="短路保护" RiskLevel="NG2" FailureCode="TV_SHORT" />
+  <Map Code="ARC" Display="电弧保护" RiskLevel="NG2" FailureCode="TV_ARC" />
+  <Map Code="GFI" Display="触电短路" RiskLevel="NG2" FailureCode="TV_SHORT" />
+  <Map Code="BREAKDOWN" Display="击穿保护" RiskLevel="NG2" FailureCode="TV_BREAKDOWN" />
+  <Map Code="ERROR" Display="功放板错误" RiskLevel="NG3" FailureCode="TV_AMP_ERROR" />
+  <Map Code="OV" Display="过压保护" RiskLevel="NG2" FailureCode="TV_OV" />
+  <Map Code="UPPER" Display="超出上限" RiskLevel="NG2" FailureCode="TV_HI_LIMIT" />
+  <Map Code="HI-LIMIT" Display="超上限" RiskLevel="NG2" FailureCode="TV_HI_LIMIT" />
+  <Map Code="LO-LIMIT" Display="超下限" RiskLevel="NG3" FailureCode="TV_LO_LIMIT" />
+  <Map Code="LOWER" Display="低于下限" RiskLevel="NG3" FailureCode="TV_LO_LIMIT" />
+  <Map Code="RISELOW" Display="缓升上限报警" RiskLevel="NG3" FailureCode="TV_RISE_LOW" />
+</StatusMappings>
