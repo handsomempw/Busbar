@@ -29,6 +29,9 @@ namespace BusbarCompressionSystem.Utils
         /// <summary>前检拍照不良（原 NG1）。</summary>
         public const string PrePhotoNg = "PRE_PHOTO_NG";
 
+        /// <summary>工单核验未完成，按 NG1 退出本轮，允许恢复后重新扫码。</summary>
+        public const string CheckFailed = "CHECK_FAILED";
+
         /// <summary>参数下发失败（产品尚未测 → 低风险）。</summary>
         public const string ParamDownloadFail = "PARAM_DOWNLOAD_FAIL";
 
@@ -80,7 +83,7 @@ namespace BusbarCompressionSystem.Utils
             CommFail,                                               // 通讯类 NG2
             ParamDownloadFail, ParamReadbackFail,                   // 未测类 NG3（客户决策 2-b：产品还没测）
             TvLoLimit, PressureOver, ResOver, AoiNg, TestAbort,
-            ConfigError, PrePhotoNg, AoiLimit, CheckData, TvCheck
+            ConfigError, PrePhotoNg, CheckFailed, AoiLimit, CheckData, TvCheck
         };
 
         /// <summary>代码 → 中文名。初始化后只读。</summary>
@@ -92,6 +95,7 @@ namespace BusbarCompressionSystem.Utils
                 { PressureOver, "压力超限" },
                 { TestAbort, "测试中止" },
                 { PrePhotoNg, "前检拍照不良" },
+                { CheckFailed, "数据库核验失败" },
                 { ParamDownloadFail, "参数下发失败" },
                 { ParamReadbackFail, "参数回读失败" },
                 { AoiNg, "AOI不良" },
@@ -115,6 +119,7 @@ namespace BusbarCompressionSystem.Utils
                 { PressureOver, RiskLevel.Low },
                 { TestAbort, RiskLevel.Low },
                 { PrePhotoNg, RiskLevel.Photo },
+                { CheckFailed, RiskLevel.Photo },
                 { ParamDownloadFail, RiskLevel.Low },
                 { ParamReadbackFail, RiskLevel.Low },
                 { AoiNg, RiskLevel.Aoi },

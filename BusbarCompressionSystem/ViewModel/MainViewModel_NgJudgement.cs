@@ -42,7 +42,10 @@ namespace BusbarCompressionSystem.ViewModel
             if (!isInspection)
             {
                 if (!sqlite.TryLoadNgJudgementRow(wocode, partnoid, sn, out row))
-                    writeLog($"[{stageTag}] NG判定行读取失败，SN={sn}，尝试从当前产品内存记录恢复判定依据", true);
+                {
+                    writeLog($"[{stageTag}] 工单={wocode}，SN={sn}，未取得本轮非IR记录，按NG1报工，详见数据库日志", true);
+                    return NgFailureClassifier.Classify(new NgJudgementInput { PersistedFailureCode = NgFailureCodes.CheckFailed });
+                }
             }
 
             if (row != null)
@@ -63,7 +66,7 @@ namespace BusbarCompressionSystem.ViewModel
             }
             else
             {
-                // 点检 / 读库失败：退回内存记录，保证"没有数据库也能判"
+                // 点检仅使用内存中的标准件记录。
                 ProductInfoRecord pi;
                 if (TryFindProductInfoRecord(sn, out pi) && pi != null)
                 {
@@ -81,9 +84,16 @@ namespace BusbarCompressionSystem.ViewModel
 
             TvStatusTranslator.ApplyTerminalEvidence(ref input, terminalStatus);
             NgJudgement judgement = NgFailureClassifier.Classify(input);
-            writeLog($"[{stageTag}] NG判定，SN={sn}, 结果={judgement}, 采信原码={terminalStatus ?? "无"}, TVInfo={input.TvInfo}, " +
+            string detail = input.TvCommunicationFailure ? "仪器未形成可信结束态"
+                : !input.TakePhoto1 ? "未取得前检合格记录"
+                : input.Res < 0 ? "阻值缺失、解析失败或无效"
+                : input.TvMaxVoltage <= 0 ? "无有效峰值电压"
+                : !input.TvResult ? "仪器判定失败"
+                : !input.PressureResult.HasValue ? "压力结果缺失或无法解析"
+                : "参见实测值";
+            writeLog($"[{stageTag}] 分项判定，工单={wocode}，SN={sn}, 结果={judgement}, 采信原码={terminalStatus ?? "无"}, TVInfo={input.TvInfo}, " +
                      $"RES={input.Res}/{input.ResMax}, TV={input.TvMaxVoltage}/{input.TvResult}, " +
-                     $"压力={DescribeTriState(input.PressureResult)}, AOI={(aoiNg ? "NG" : "OK")}", false);
+                     $"压力={DescribeTriState(input.PressureResult)}, AOI不良标记={aoiNg}，备注={detail}", false);
             return judgement;
         }
 
@@ -118,7 +128,7 @@ namespace BusbarCompressionSystem.ViewModel
                 resultstr = judgement.ProtocolString + "|" + judgement.FailureCode + "|" + judgement.PrimaryAoiPoint;
             }
 
-            writeLog($"[{stageTag}] 判定出口覆盖，回包={msg}，MES文案={resultstr}，点检={isInspection}", false);
+            writeLog($"[{stageTag}] 判定出口，回包={msg}，MES文案={resultstr}，点检={isInspection}", false);
         }
 
         /// <summary>「本轮未测试」落库用的固定中文名（不是 13 项不良项目之一，故 <c>FAILURE_CODE</c> 必须留 NULL）。</summary>
@@ -230,9 +240,16 @@ namespace BusbarCompressionSystem.ViewModel
                 NgRiskLevel.ToDbText(RiskLevel.High),
                 NgFailureCodes.GetDisplayName(NgFailureCodes.RetestLimit));
 
+            if (!saved && !IsDualYElectricalTestModeActive())
+            {
+                // 最新行已隔离时保留原主因，CHECK1 可直接读取这条证据。
+                sqlite.NgJudgementRow row;
+                saved = sqlite.TryLoadNgJudgementRow(wocode, partnoid, sn, out row)
+                    && row.RiskLevel == NgRiskLevel.HighProtocol && !string.IsNullOrWhiteSpace(row.FailureCode);
+            }
             if (!saved)
             {
-                writeLog($"[{stageTag}] SN={sn}，复测结果保存失败", true);
+                writeLog($"[{stageTag}] SN={sn}，无法确认本轮NG2记录，完成信号写2，请人工隔离并核对报工", true);
             }
             else
             {

@@ -32,7 +32,7 @@ namespace BusbarCompressionSystem.ViewModel
         /// 将视觉结果发送给机器人，作为 CHECK 与AOI流程之间的联动回执。
         /// 发送成功时同步记录通讯日志；发送失败由底层 TCP 事件和断线提示接管。
         /// </summary>
-        /// <param name="cmd">发送给机器人控制器的指令码，OK / NG1 前检 / NG2 高风险 / NG3 低风险 / NG4 视觉。</param>
+        /// <param name="cmd">发送给机器人控制器的指令码，OK / NG1 前检或工单核验异常 / NG2 高风险 / NG3 低风险 / NG4 视觉。</param>
         public void SendMsgRobot(string cmd)
         {
             DataModel.Settingmodel.TcpServerRobot.SendMessage(cmd);
@@ -486,7 +486,7 @@ namespace BusbarCompressionSystem.ViewModel
         /// 将通信异常 / 本轮未测映射为机器人回包与可区分的 MES 原因文案。
         /// 通信异常 → <b>NG2 高风险</b>（客户决策 2-b：产品已测但结果不可信）；
         /// 本轮未测 → <b>NG3 低风险</b>（产品尚未测，可重测）。
-        /// 前检结果仅作最低优先级证据，实际电测通信异常优先。未测场景保留已有明确主因。
+        /// 标准线 NG1 已由入口或前检确定，按原主因报工。未测场景保留已有明确主因。
         /// </summary>
         /// <param name="kind">ClassifyStandardTvReportKind 的归类结果。</param>
         /// <param name="checkCode">sqlite.Check1/Check2 返回码：0合格，1拍照，2耐压，3阻值或压力，4AOI。</param>
@@ -1123,7 +1123,7 @@ namespace BusbarCompressionSystem.ViewModel
                         // 实际会根据Check1返回值在switch中被覆盖
                         string resultstr = "拍照留底不良";
                         // 根据Check1返回的错误代码，映射为机器人可识别的消息和中文结果描述
-                        // Check1返回值：0=全部合格, 1=拍照不良, 2=耐压不良, 3=阻值或压力不良
+                        // Check1返回值：0=全部合格, 1=前检或工单核验失败, 2=耐压不良, 3=阻值或压力不良
                         // 注意：case 4(AOI不良)在Check1中不会出现，仅在Check2中才有
                         // 说明：本 switch 现在只作「兜底文案」，最终等级与文案由下方 ApplyJudgementToOutcome 统一给出
                         switch (r)
@@ -1200,7 +1200,8 @@ namespace BusbarCompressionSystem.ViewModel
                         // CHECK1=0 表示前置电测、阻值、压力和拍照留底均已满足 AOI 放行条件。
                         // 在发送机器人 OK 前累计一次 AOI 入口；后续 A1/A2/A3 指令属于同一轮 AOI，不再重复计数。
                         // 新体系判出不良的产品不消耗 AOI 次数（原逻辑靠 r==0 隐式保证，这里显式加一道）。
-                        if (r == 0 && !judgement.HasFailure && tvReportKind == StandardTvReportKind.Trusted)
+                        bool reachedAoiEntry = r == 0 && !judgement.HasFailure && tvReportKind == StandardTvReportKind.Trusted;
+                        if (reachedAoiEntry)
                         {
                             var product = DataModel.Processmodel.TakePhotoTestMode2.Productinfo;
                             var entry = RecordRetestEntry(AoiRetestScope, "AOI", product.SN, product.WOCODE, product.PartNOID);
@@ -1221,21 +1222,23 @@ namespace BusbarCompressionSystem.ViewModel
                             "CHECK1");
 
                         #region 过程上传与报工
-                        if (NgStationRouting.ShouldReport(MSG))
+                        try
                         {
-                            SaveStandardElectricalProcessDataToMes(
-                                "CHECK1",
-                                DataModel.Settingmodel.SETTING_DATA.StationCode,
-                                DataModel.Settingmodel.SETTING_DATA.MachineID,
-                                DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
-                                DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
-                                DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
-                                resultstr,
-                                uploadAllModes: true);
+                            if (NgStationRouting.ShouldUploadProcess(MSG, reachedAoiEntry && !isAoiOnlyMode))
+                                SaveStandardElectricalProcessDataToMes(
+                                    "CHECK1",
+                                    DataModel.Settingmodel.SETTING_DATA.StationCode,
+                                    DataModel.Settingmodel.SETTING_DATA.MachineID,
+                                    DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
+                                    DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
+                                    DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
+                                    resultstr,
+                                    uploadAllModes: true);
+                        }
+                        finally
+                        {
                             report(ss[1], ss[0], resultstr);
                         }
-                        else
-                            writeLog($"[CHECK1] SN={DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN}，拍照留底不良，跳过电测报工", false);
                         #endregion
 
                         writeLog($"数据校验1->结果:{resultstr}");
@@ -1521,28 +1524,28 @@ namespace BusbarCompressionSystem.ViewModel
                             "CHECK2");
 
                         writeLog($"数据校验2->结果:{resultstr}");
-                        SendMsgRobot(MSG);
-
                         #region 过程上传与报工
-                        if (NgStationRouting.ShouldReport(MSG))
+                        try
                         {
-                            SaveStandardElectricalProcessDataToMes(
-                                "CHECK2",
-                                DataModel.Settingmodel.SETTING_DATA.StationCode2,
-                                DataModel.Settingmodel.SETTING_DATA.MachineID,
-                                DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
-                                DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
-                                DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
-                                resultstr,
-                                uploadAllModes: false);
-
+                            SendMsgRobot(MSG);
+                            if (NgStationRouting.ShouldUploadProcess(MSG, false))
+                                SaveStandardElectricalProcessDataToMes(
+                                    "CHECK2",
+                                    DataModel.Settingmodel.SETTING_DATA.StationCode2,
+                                    DataModel.Settingmodel.SETTING_DATA.MachineID,
+                                    DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
+                                    DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
+                                    DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
+                                    resultstr,
+                                    uploadAllModes: false);
+                        }
+                        finally
+                        {
                             report2(
                                 DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
                                 DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
                                 resultstr);
                         }
-                        else
-                            writeLog($"[CHECK2] SN={DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN}，拍照留底不良，跳过电测报工", false);
                         #endregion
 
 

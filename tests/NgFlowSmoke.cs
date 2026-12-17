@@ -91,7 +91,7 @@ internal static class NgFlowSmoke
             if (sn=="PHOTO")
             {
                 Check(code==1 && row.TerminalStatus==null && string.IsNullOrEmpty(row.TvInfo)
-                    && !sqlite.HasPassedPrecheck("ROUTE","P",sn) && !NgStationRouting.ShouldReport(result.ProtocolString), "前检失败跳过测试和报工");
+                    && !sqlite.HasPassedPrecheck("ROUTE","P",sn) && !NgStationRouting.ShouldUploadProcess(result.ProtocolString,false), "前检失败只报工，跳过电测过程上传");
                 Check(sqlite.ReadString("SELECT COUNT(*) FROM RetestEntryCounter WHERE SN='PHOTO'",sqlite.CheckDataBase("ROUTE","P",sn))=="0","拍照失败免计数");
             }
             string expected = sn=="PHOTO"?"NG1":sn=="ZERO"?"NG2":sn=="NOPRESSURE"?"NG3":sn=="GOOD"?"OK":"NG4";
@@ -101,6 +101,50 @@ internal static class NgFlowSmoke
                 && sqlite.HasRiskLevelNg2("ROUTE","P",sn)==(expected=="NG2"),sn+" 归档与锁定");
             Console.WriteLine("PASS " + sn + " check=" + code + " => " + result.MesErrorDesc);
         }
+    }
+
+    private static void CheckEntryFailures()
+    {
+        var beforeStart = NgTerminalConfirmSmoke.RunInstrument(new[] { "PASS" }, new List<string>(), "READBACK", false, true);
+        var input = new NgJudgementInput { TakePhoto1 = true, TvInfo = TvArchive.BuildTvInfo(beforeStart, false) };
+        TvStatusTranslator.ApplyTerminalEvidence(ref input, beforeStart.TerminalStatus);
+        var failure = NgFailureClassifier.ReconcileCheck(NgFailureClassifier.Classify(input), 2, true);
+        Check(beforeStart.PreStartReadbackFailed && !beforeStart.Success && failure.ProtocolString == "NG3"
+            && failure.FailureCode == "PARAM_READBACK_FAIL" && TvArchive.BuildTvInfo(beforeStart,false,false) == "[DCW]通信异常",
+            "测前回读异常 " + failure);
+
+        int count;
+        Check(sqlite.CheckAndCountEntry("ABSENT","P","NOFILE","AOI",1,out count) == sqlite.EntryDecision.Unavailable
+            && !sqlite.UpdateFailureClassification("ABSENT","P","NOFILE","CHECK_FAILED","NG1","数据库核验失败")
+            && !File.Exists(Path.Combine("数据库","ABSENT.db")), "缺库时禁止用空库替换历史");
+        string cs = sqlite.CheckDataBase("ROUTE","P","GOOD");
+        sqlite.excute_sql("CREATE TRIGGER fail_count BEFORE INSERT ON RetestEntryCounter BEGIN SELECT RAISE(ABORT,'counter failure'); END;",cs);
+        foreach (var scope in new[] { "AOI", "ELECTRICAL" })
+        {
+            bool aoi = scope == "AOI";
+            string sn = aoi ? "GOOD" : "NOENTRY";
+            if (!aoi) Check(sqlite.CREATENEWLINE("ROUTE","P",sn,"1","SIM",DateTime.Now)
+                && sqlite.UpdateTakePhoto1("ROUTE","P",sn,true), "电测核验前建账");
+            var entry = sqlite.CheckAndCountEntry("ROUTE","P",sn,scope,1,out count);
+            Check(entry == sqlite.EntryDecision.Unavailable, scope + " 故障注入");
+            var j = NgStationRouting.ResolveAoiEntry(entry);
+            Check(j.MesErrorDesc == "NG1|CHECK_FAILED|数据库核验失败"
+                && NgStationRouting.ShouldUploadProcess(j.ProtocolString,aoi) == aoi, scope + " 核验失败报工 " + j);
+            sqlite.NgJudgementRow row;
+            Check(sqlite.UpdateFailureClassification("ROUTE","P",sn,j.FailureCode,j.ProtocolString,j.FailureName)
+                && sqlite.TryLoadNgJudgementRow("ROUTE","P",sn,out row) && row.RiskLevel == "NG1"
+                && row.FailureCode == "CHECK_FAILED" && row.TvResult == aoi
+                && !sqlite.HasPassedPrecheck("ROUTE","P",sn) && !sqlite.HasRiskLevelNg2("ROUTE","P",sn)
+                && sqlite.ReadString("SELECT COUNT(*) FROM RetestEntryCounter WHERE SN='"+sn+"' AND PROCESS_SCOPE='"+scope+"'",cs)=="0",
+                scope + " 核验失败保留实测结果、免计数、跳后续测试");
+            Check(NgFailureClassifier.ReconcileCheck(j,1,false).FailureCode == "CHECK_FAILED", "核验失败被覆盖");
+        }
+        sqlite.excute_sql("DROP TRIGGER fail_count",cs);
+        Check(sqlite.CREATENEWLINE("ROUTE","P","NOENTRY","1","SIM",DateTime.Now)
+            && sqlite.UpdateTakePhoto1("ROUTE","P","NOENTRY",true) && sqlite.HasPassedPrecheck("ROUTE","P","NOENTRY")
+            && sqlite.CheckAndCountEntry("ROUTE","P","NOENTRY","ELECTRICAL",1,out count)==sqlite.EntryDecision.Allowed && count==1,
+            "工单库恢复后重扫能测");
+        Console.WriteLine("PASS pre-start readback, NG1 entry rollback and rescan");
     }
 
     private static int Main(string[] args)
@@ -120,6 +164,7 @@ internal static class NgFlowSmoke
             Replay("CONFLICT2", new[]{"PASS","SHORT"}, null, "通信异常", "COMM_FAIL", "NG2");
             Replay("MISSING", new[]{"BREAKDOWN",null}, "BREAKDOWN", "击穿保护", "TV_BREAKDOWN", "NG2");
             CheckStationRoutes();
+            CheckEntryFailures();
             Replay("UNKNOWN", new[]{"PASS","UNKNOWN"}, "PASS", "测试合格", null, "OK");
             return 0;
         }

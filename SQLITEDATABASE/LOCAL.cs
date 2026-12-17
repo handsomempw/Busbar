@@ -364,7 +364,16 @@ namespace SQLITEDATABASE
         {
             if (string.IsNullOrWhiteSpace(wo) || string.IsNullOrWhiteSpace(sn)) return false;
             NgJudgementRow row;
-            return TryLoadNgJudgementRow(wo, part, sn, out row) && row.TakePhoto1
+            return TryLoadNgJudgementRow(wo, part, sn, out row) && AllowsElectricalTest(row);
+        }
+
+        /// <summary>首项失败后，后续耐压与 IR 触发共用本轮跳过依据。</summary>
+        /// <param name="row">本轮最新非 IR 行。</param>
+        /// <returns>前检通过且当前行没有拦截或失败证据时为 true。</returns>
+        public static bool AllowsElectricalTest(NgJudgementRow row)
+        {
+            return row != null && row.TakePhoto1
+                && (string.IsNullOrWhiteSpace(row.TvInfo) || row.TvResult)
                 && row.RiskLevel != "NG1" && row.RiskLevel != "NG2" && row.RiskLevel != "NG4";
         }
 
@@ -395,8 +404,9 @@ namespace SQLITEDATABASE
                 WriteErrorLog("[数据库异常]入口工单库缺失", $"类别={processScope}", SN, WOCODE);
                 return EntryDecision.Unavailable;
             }
-            string cs = CheckDataBase(WOCODE, PARTNOID, SN);
+            string cs = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
             if (string.IsNullOrEmpty(cs)) return EntryDecision.Unavailable;
+            string step = "打开工单库并获取事务锁";
             try
             {
                 using (var db = new SQLiteConnection(cs + ";Default Timeout=3"))
@@ -407,23 +417,28 @@ namespace SQLITEDATABASE
                     {
                         cmd.Transaction = tx;
                         cmd.Parameters.AddWithValue("@sn", SN);
+                        step = "查询历史NG2";
                         cmd.CommandText = RiskLookupSql;
                         if (cmd.ExecuteScalar() != null) return EntryDecision.Locked;
 
+                        step = "准备次数表";
                         cmd.CommandText = @"CREATE TABLE IF NOT EXISTS RetestEntryCounter(
                             SN TEXT NOT NULL, PROCESS_SCOPE TEXT NOT NULL, ENTRY_COUNT INTEGER NOT NULL,
                             UPDATED_AT TEXT NOT NULL, PRIMARY KEY(SN, PROCESS_SCOPE))";
                         cmd.ExecuteNonQuery();
                         cmd.Parameters.AddWithValue("@scope", processScope);
+                        step = "读取已用次数";
                         cmd.CommandText = "SELECT ENTRY_COUNT FROM RetestEntryCounter WHERE SN=@sn AND PROCESS_SCOPE=@scope";
                         entryCount = Convert.ToInt32(cmd.ExecuteScalar() ?? 0, CultureInfo.InvariantCulture);
                         if (entryCount >= maxEntryCount) return EntryDecision.Limit;
 
+                        step = "登记本轮次数";
                         cmd.CommandText = @"INSERT OR REPLACE INTO RetestEntryCounter(SN,PROCESS_SCOPE,ENTRY_COUNT,UPDATED_AT)
                             VALUES(@sn,@scope,@count,@stamp)";
                         cmd.Parameters.AddWithValue("@count", entryCount + 1);
                         cmd.Parameters.AddWithValue("@stamp", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
-                        if (cmd.ExecuteNonQuery() != 1) return EntryDecision.Unavailable;
+                        if (cmd.ExecuteNonQuery() != 1) throw new InvalidOperationException("入口计数未写入");
+                        step = "提交入口计数";
                         tx.Commit();
                         entryCount++;
                         return EntryDecision.Allowed;
@@ -433,7 +448,7 @@ namespace SQLITEDATABASE
             catch (Exception ex)
             {
                 entryCount = 0;
-                WriteErrorLog("[数据库异常]入口核验失败", $"类别={processScope}, 异常={ex.Message}", SN, WOCODE);
+                WriteErrorLog("[数据库异常]入口核验失败", $"类别={processScope}, 步骤={step}, 异常={ex.Message}", SN, WOCODE);
                 return EntryDecision.Unavailable;
             }
         }
@@ -455,7 +470,7 @@ namespace SQLITEDATABASE
         {
             try
             {
-                string _connstr = CheckDataBase(WOCODE, PARTNOID, SN);
+                string _connstr = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
 
                 if (string.IsNullOrEmpty(_connstr))
                 {
@@ -621,7 +636,7 @@ namespace SQLITEDATABASE
         {
             try
             {
-                string _connstr = CheckDataBase(WOCODE, PARTNOID, SN);
+                string _connstr = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
 
                 if (string.IsNullOrEmpty(_connstr))
                 {
@@ -749,7 +764,7 @@ namespace SQLITEDATABASE
         {
             try
             {
-                string _connstr = CheckDataBase(WOCODE, PARTNOID, SN);
+                string _connstr = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
 
                 if (string.IsNullOrEmpty(_connstr))
                 {
@@ -1017,7 +1032,7 @@ namespace SQLITEDATABASE
         {
             try
             {
-                string _connstr = CheckDataBase(WOCODE, PARTNOID, SN);
+                string _connstr = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
 
                 if (string.IsNullOrEmpty(_connstr))
                 {
@@ -1237,7 +1252,7 @@ namespace SQLITEDATABASE
             var result = new List<ElectricalTestProcessRow>();
             try
             {
-                string _connstr = CheckDataBase(WOCODE, PARTNOID, SN);
+                string _connstr = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
                 if (string.IsNullOrEmpty(_connstr))
                 {
                     WriteErrorLog("[追踪]GetStandardElectricalTestProcessRows-连接串为空", "CheckDataBase返回空", SN, WOCODE);
@@ -1325,7 +1340,7 @@ namespace SQLITEDATABASE
         {
             try
             {
-                string connstring = CheckDataBase(WOCODE, PARTNOID, SN);
+                string connstring = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
                 if (string.IsNullOrEmpty(connstring))
                 {
                     WriteErrorLog("[追踪]GetLatestStandardAttemptRecordId-连接串为空", "CheckDataBase返回空", SN, WOCODE);
@@ -1645,7 +1660,7 @@ namespace SQLITEDATABASE
         {
             try
             {
-                string _connstr = CheckDataBase(WOCODE, PARTNOID, SN);
+                string _connstr = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
 
                 if (string.IsNullOrEmpty(_connstr))
                 {
@@ -1697,6 +1712,17 @@ namespace SQLITEDATABASE
         /// <returns>返回数据库连接字符串，失败返回空字符串</returns>
         public static string CheckDataBase(string WOCODE, string PARTNOID, string SN)
         {
+            return PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, true);
+        }
+
+        /// <summary>在制产品只打开原库，防止缺失历史隔离和次数记录时生成空库。</summary>
+        /// <param name="WOCODE">工单号，定位库文件。</param>
+        /// <param name="PARTNOID">工单料号，兼容现有定位接口。</param>
+        /// <param name="SN">用于设备异常追溯。</param>
+        /// <param name="allowCreate">允许从模板建账时为 true。</param>
+        /// <returns>工单连接串，缺库或打开异常时为空。</returns>
+        private static string PrepareWorkOrderDatabase(string WOCODE, string PARTNOID, string SN, bool allowCreate)
+        {
             try
             {
                 string defaultdb = $"{Environment.CurrentDirectory}\\数据库\\default.db";
@@ -1713,6 +1739,11 @@ namespace SQLITEDATABASE
                 {
                     if (!File.Exists(db))
                     {
+                        if (!allowCreate)
+                        {
+                            WriteErrorLog("[数据库异常]在制工单库缺失", db, SN, WOCODE);
+                            return string.Empty;
+                        }
                         if (!File.Exists(defaultdb))
                         {
                             UiLog?.Invoke($"模板数据库不存在请复制文件到目录: {defaultdb}");
@@ -1896,13 +1927,13 @@ namespace SQLITEDATABASE
         {
             try
             {
-                string _connstr = CheckDataBase(WOCODE, PARTNOID, SN);
+                string _connstr = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
 
                 if (string.IsNullOrEmpty(_connstr))
                 {
                     // 【系统异常】数据库连接失败
                     WriteErrorLog("[数据库异常]CHECK1-连接失败",
-                        "数据库连接字符串获取失败，数据库文件不存在或创建失败，返回值=1(伪装为拍照不良)",
+                        "数据库连接字符串获取失败，数据库文件不存在或创建失败，标准线走NG1工单核验异常",
                         SN, WOCODE);
                     return tvOnlyMode ? 2 : 1;
                 }
@@ -2223,7 +2254,7 @@ namespace SQLITEDATABASE
         {
             try
             {
-                string _connstr = CheckDataBase(WOCODE, PARTNOID, SN);
+                string _connstr = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
 
                 if (string.IsNullOrEmpty(_connstr))
                 {
@@ -2648,7 +2679,7 @@ namespace SQLITEDATABASE
             row = null;
             try
             {
-                string _connstr = CheckDataBase(WOCODE, PARTNOID, SN);
+                string _connstr = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
                 if (string.IsNullOrEmpty(_connstr)) return false;
 
                 string sql = $"SELECT ID, FAILURE_CODE, FAILURE_NAME, RISK_LEVEL, TAKEPHOTO1, RES, TVMAXVOLTAGE, TVRESULT, TVInfo, TV_TERMINAL_CODE, PRESSURE_RESULT, TAKEPHOTO2 " +
@@ -2656,7 +2687,7 @@ namespace SQLITEDATABASE
                 DataTable dt = Read(sql, _connstr);
                 if (dt == null || dt.Rows.Count == 0)
                 {
-                    WriteErrorLog("[追踪]TryLoadNgJudgementRow-无记录", $"SN={SN} 无最新非IR行", SN, WOCODE);
+                    WriteErrorLog("[追踪]TryLoadNgJudgementRow", dt == null ? "非IR行查询失败" : "当前SN无非IR行", SN, WOCODE);
                     return false;
                 }
 
@@ -2728,7 +2759,7 @@ namespace SQLITEDATABASE
             var elapsed = Stopwatch.StartNew();
             try
             {
-                string _connstr = CheckDataBase(WOCODE, PARTNOID, SN);
+                string _connstr = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
                 if (string.IsNullOrEmpty(_connstr))
                 {
                     WriteErrorLog("[数据库异常]判定保存失败", $"工单库无法打开，项目={failureCode}，分流={riskLevel}", SN, WOCODE);

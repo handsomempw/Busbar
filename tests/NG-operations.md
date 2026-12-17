@@ -10,8 +10,8 @@
 |---|---|---|
 | TV_TERMINAL_CODE | TEXT | ACW/DCW 最终采信的原码，矛盾或测前失败为空 |
 | FAILURE_CODE | TEXT | 主不良代码。合格、未测试可为空 |
-| FAILURE_NAME | TEXT | 业务名称或 AOI 点位列表 |
-| RISK_LEVEL | TEXT | NG2 隔离、NG3 可复测。复测仍受次数限制 |
+| FAILURE_NAME | TEXT | 主不良代码的业务名称，供诊断与追溯 |
+| RISK_LEVEL | TEXT | NG1 前检或核验异常、NG2 隔离、NG3 可复测、NG4 视觉；合格留空。复测仍受次数限制 |
 | RETEST_SEQ | INTEGER | 预留列，当前计数查询 RetestEntryCounter |
 
 DCW_STABLE_MAX_VOLTAGE 及 RetestEntryCounter 已在基线中存在。IX_Busbar_SN_ID 是新增本地索引。首次打开大工单库会创建索引，发布前用与现场同规模的副本测首次打开耗时和空间。上传 .db 整文件时保留一致性快照，确认备份能正常打开。跨库按列抽取时核对字段白名单，尤其检查 SELECT * 和按列序号复制。
@@ -28,7 +28,8 @@ Oracle 的 SaveBusBarData 与 BuildAoiProcessInsertSql 均显式写原有 19 列
 
 | 标准工位场景 | 机器人回包 | 归档及动作 |
 |---|---|---|
-| 前检缺图、超时或触发异常 | NG1 | 有效身份写 TAKEPHOTO1=0，D1003=1。耐压首项及第二项都跳过参数下发和启动，完成地址写 1。跳过 IR 测试、入口计数与电测报工，CHECK1 记录 PRE_PHOTO_NG |
+| 前检缺图、超时或触发异常 | NG1 | 有效身份写 TAKEPHOTO1=0，D1003=1。耐压、IR 跳测，免计数。CHECK1 报 PRE_PHOTO_NG，跳过电测过程上传 |
+| 电测或 AOI 入口核验异常 | NG1 | CHECK_FAILED，保留已有电测，跳过 AOI，计数事务回滚，CHECK1 报工 |
 | 电测高风险、历史锁定或电测次数用尽 | NG2 | 同机同工单按 SN 查询历史 NG2，超限或锁定以 RETEST_LIMIT 分流 |
 | 电测低风险或本轮未测 | NG3 | 具体项目依工艺规则判定，本轮未测保留空项目码 |
 | AOI 入口次数用尽 | NG4 | CHECK1 返回 AOI_RETEST_LIMIT，保存电测实测结果及 AOI 超限原因，跳过拍摄。超限不增加次数 |
@@ -37,7 +38,7 @@ Oracle 的 SaveBusBarData 与 BuildAoiProcessInsertSql 均显式写原有 19 列
 
 - 产品身份无效时前检继续写 2。点检和双 Y 采用独立入口。PLC 旧表中的 D1003 说明以现场有效身份下的完成握手约定为准。
 - 同站同设备 10 秒内仅复用最新未分类且无耐压文本的占位行。前检只写拍照字段，保留已判行。普通产品电测与 AOI 独立计数，只有 NG2 形成全局复测拦截。AOI 超限在 CHECK1 已经与机器人交互，直接回 NG4；后续同 SN 的 AOI 次数仍受上限约束。
-- 工单库在同一事务内检查 NG2 和累计次数。短锁由驱动限时等待。电测入口核验或超限记录保存失败时按本工位异常完成值 2 处理。AOI 入口核验异常按 NG2 回包，日志注明原因。单纯数据库写入失败时保留已得出的分流，记录工单、SN、原因和耗时。历史锁定依赖成功提交的 SQLite 行，持续写失败需要对照数据库异常日志和实际皮带复核实物。
+- 工单库在同一事务内检查 NG2 和累计次数。参数下发或启动前回读失败按 NG3 处理。耐压入口异常、参数失败及拦截确认记录后写 1；无法确认分流证据时写 2，人工核对实物与报工。CHECK1 已取得结论后即使归档失败也按已知结论报工并记录日志。缺失工单库时保留现场，禁止用空模板替换。
 
 - **映射 D8**。新判定优先采用有效 XML 等级，PASS 保持合格；同一项目已有归档等级则按归档复判。SHORT/GFI、BREAKDOWN、UPPER/HI-LIMIT、ARC、OV 采用 NG2，LOWER/LO-LIMIT、ERROR、RISELOW 采用 NG3。已配置为结束码的 ABORT 按测试中止 NG3。未识别的报文按通信异常策略处理。自定义仪器码可配置 Display、FailureCode 和 RiskLevel。等级缺失或非法时先按内置原码，再按已知业务项目，仍无法判断则 NG2 并告警。保留历史中文唯一匹配，重名记录无原码时按未知处理。修改 XML 后重启并核对有效配置。
 

@@ -29,11 +29,13 @@ internal static class NgTerminalConfirmSmoke
     /// <param name="diagnostics">收集诊断日志行（AT9620.DiagnosticLog 的输出）。</param>
     /// <param name="sn">注入的 DiagnosticSn。</param>
     /// <param name="measureDwell">验证直流稳定段时等待真实保压时间，状态回放可跳过等待。</param>
-    internal static AT9620.Result RunInstrument(IList<string> script, List<string> diagnostics, string sn, bool measureDwell = true)
+    /// <param name="mismatch">模拟启动前回读电压与设定不符，并确认仪器未收到启动命令。</param>
+    internal static AT9620.Result RunInstrument(IList<string> script, List<string> diagnostics, string sn, bool measureDwell = true, bool mismatch = false)
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        bool started = false;
         Task server = Task.Run(() =>
         {
             try
@@ -48,7 +50,12 @@ internal static class NgTerminalConfirmSmoke
                     {
                         string response;
                         if (command == "FUNC:SOUR:STEP?") response = "STEP-TOTAL 1";
-                        else if (command == "rp? 1") response = "DCW,2700,6,0,0,0,0,0,0,0";
+                        else if (command == "rp? 1") response = mismatch ? "DCW,800,6,0,0,0,0,0,0,0" : "DCW,2700,6,0,0,0,0,0,0,0";
+                        else if (command == "FUNCtion:STARt")
+                        {
+                            started = true;
+                            continue;
+                        }
                         else if (command == "Fetch?")
                         {
                             int index = Math.Min(fetches, script.Count - 1);
@@ -103,6 +110,7 @@ internal static class NgTerminalConfirmSmoke
             meter.DiagnosticLog = line => { lock (diagnostics) { diagnostics.Add(line ?? string.Empty); } };
             AT9620.Result result = meter.Start();
             Require(server.Wait(30000), "假仪器线程未结束");
+            Require(!mismatch || !started, "参数不一致仍启动了耐压");
             return result;
         }
         finally

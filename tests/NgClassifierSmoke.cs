@@ -169,9 +169,9 @@ internal static class NgClassifierSmoke
         mixed.PersistedFailureCode = "CUSTOM";
         mixed.PersistedRisk = RiskLevel.High;
         Expect(NgFailureClassifier.Classify(mixed), "CUSTOM", RiskLevel.High, "D8-复判");
-        // TC-20 码表每项都必须有风险等级，且等级 ∈ {High, Low, None}
+        // TC-20 码表每项都必须有风险等级，覆盖五值分流
         IList<string> all = NgFailureCodes.GetAll();
-        Require(all.Count == 17, "TC-20 码表应为 17 项，实际=" + all.Count);
+        Require(all.Count == 18 && all.Contains("CHECK_FAILED"), "TC-20 含工单核验异常的码表应为 18 项，实际=" + all.Count);
         foreach (string code in all)
         {
             RiskLevel risk;

@@ -197,7 +197,7 @@ namespace BusbarCompressionSystem.Utils
                 return new NgJudgement { Risk = RiskLevel.None, Reason = "全部判定项目合格" };
 
             string primary = SelectPrimary(codes, input);
-            NgJudgement result = Build(primary, "多项目择优（风险降序+优先级表）", codes,
+            NgJudgement result = Build(primary, codes.Count == 1 ? NgFailureCodes.GetDisplayName(primary) : "多项异常：" + string.Join(",", codes), codes,
                 EffectiveRisk(input, primary));
             result.AoiNgPoints = input.AoiNgPoints;
             return WithTvName(result, input);
@@ -271,7 +271,9 @@ namespace BusbarCompressionSystem.Utils
             if (string.IsNullOrWhiteSpace(code)) return RiskLevel.None;
             string normalized = code.Trim();
 
-            if (normalized == NgFailureCodes.PrePhotoNg) return RiskLevel.Photo;
+            if (input.PersistedRisk == RiskLevel.High && string.Equals(normalized, input.PersistedFailureCode, StringComparison.OrdinalIgnoreCase))
+                return RiskLevel.High;
+            if (normalized == NgFailureCodes.PrePhotoNg || normalized == NgFailureCodes.CheckFailed) return RiskLevel.Photo;
             if (normalized == NgFailureCodes.AoiNg || normalized == NgFailureCodes.AoiLimit) return RiskLevel.Aoi;
             if (input.PersistedRisk.HasValue
                 && !string.IsNullOrWhiteSpace(input.PersistedFailureCode)
@@ -303,8 +305,8 @@ namespace BusbarCompressionSystem.Utils
         public static NgJudgement ReconcileCheck(NgJudgement judgement, int checkCode, bool trusted)
         {
             // TODO(D3): 按 tests/NG-operations.md 将模式完整性和原整数码合入一次工单快照判定。
-            if (checkCode == 1 && judgement.Risk != RiskLevel.High)
-                return ClassifyFromCheckCode(1, "CHECK", "拍照留底不良");
+            if (checkCode == 1 && !judgement.HasFailure)
+                return Classify(new NgJudgementInput { PersistedFailureCode = NgFailureCodes.CheckFailed });
             if (!trusted || checkCode == 0) return judgement;
             if (!judgement.HasFailure || (judgement.Risk == RiskLevel.Aoi && (checkCode == 2 || checkCode == 3)
                 && judgement.FailureCode != NgFailureCodes.AoiLimit))

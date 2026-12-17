@@ -745,12 +745,14 @@ namespace AT9620
             var r1 = Get_StepNum();
             if (!r1.Success)
             {
+                r.PreStartReadbackFailed = true;
                 Diag($"【启动中止】步骤数量读取失败：{r1.Error}");
                 r.Error = r1.Error;
                 return r;
             }
             if (r1.Value != 1)
             {
+                r.PreStartReadbackFailed = true;
                 Diag($"【启动中止】测试工艺步骤数量{r1.Value}，不等于1");
                 r.Error = $"测试工艺步骤数量{r1.Value}，不等于1";
                 return r;
@@ -767,6 +769,7 @@ namespace AT9620
                 receiveTimeoutMs: OtherCommandReceiveTimeoutMs);
             if (!r2.Success)
             {
+                r.PreStartReadbackFailed = true;
                 Diag($"【启动中止】回读工艺参数失败：{r2.Error}");
                 r.Error = r2.Error;
                 return r;
@@ -1402,6 +1405,9 @@ namespace AT9620
 
     public class Result : ObservableObject
     {
+        /// <summary>启动前步骤或工艺回读未通过，尚未发出 START。标准线据此允许复测。</summary>
+        public bool PreStartReadbackFailed { get; internal set; }
+
         /// <summary>
         /// ACW/DCW 结束态确认后采信的仪器原码。缺包沿用首个结束态，矛盾或未取得结论时为空。
         /// 过程回调仅反映当前采样，归档和分流以本字段为准。参数命令及查询响应沿用 Value。

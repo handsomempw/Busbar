@@ -1153,13 +1153,14 @@ namespace BusbarCompressionSystem.ViewModel
             {
                 bool mesOk;
                 bool reportOk;
+                bool skipReport = snapshot.IsTvInspection || snapshot.HasTvCommunicationFailure;
                 lock (_dualYMesLock)
                 {
                     mesOk = SaveDualYElectricalProcessDataToMes(
                         snapshot.Sn, snapshot.WoCode, snapshot.PartNoId, snapshot.ResultText,
                         snapshot.RequireAcw, snapshot.RequireDcw, snapshot.TestRecordIds);
 
-                    if (snapshot.IsTvInspection || snapshot.HasTvCommunicationFailure)
+                    if (skipReport)
                     {
                         reportOk = true;
                         string skipReason = snapshot.IsTvInspection ? "耐压点检" : "耐压未取得仪器可信结束态";
@@ -1171,7 +1172,7 @@ namespace BusbarCompressionSystem.ViewModel
                     }
                 }
 
-                string reportText = snapshot.IsTvInspection ? "跳过" : (reportOk ? "成功" : "失败");
+                string reportText = skipReport ? "跳过" : (reportOk ? "成功" : "失败");
                 writeLog(
                     $"[双Y后台归档] 结束，工位={snapshot.StationIndex}, SN={snapshot.Sn}, 结果={snapshot.ResultText}, MES过程数据={(mesOk ? "成功" : "失败")}, 报工={reportText}",
                     !mesOk || !reportOk);

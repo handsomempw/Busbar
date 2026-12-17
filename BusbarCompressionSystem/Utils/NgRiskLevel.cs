@@ -18,7 +18,7 @@ namespace BusbarCompressionSystem.Utils
         /// <summary>低风险，可复测 → 协议字符串 "NG3"。</summary>
         Low = 3,
 
-        /// <summary>前检留底失败，跳过电测并由 CHECK1 送拍照不良通道。</summary>
+        /// <summary>前检留底或工单核验失败，本轮由 NG1 通道退出。</summary>
         Photo = 1,
 
         /// <summary>AOI 不良或 AOI 次数用尽，按视觉工序分流。</summary>
@@ -32,7 +32,7 @@ namespace BusbarCompressionSystem.Utils
     /// </summary>
     public static class NgRiskLevel
     {
-        /// <summary>拍照留底失败的机器人分流值。</summary>
+        /// <summary>前检或工单核验失败的机器人分流值。</summary>
         public const string PhotoProtocol = "NG1";
 
         /// <summary>AOI 不良及超限的机器人分流值。</summary>
@@ -104,7 +104,7 @@ namespace BusbarCompressionSystem.Utils
         }
 
         /// <summary>
-        /// 整数码 → 风险等级。1=前检、2=高风险、3=低风险、4=AOI。
+        /// 整数码 → 风险等级。1=前检或工单核验异常、2=高风险、3=低风险、4=AOI。
         /// </summary>
         /// <param name="checkCode">Check1/Check2 的整数返回码。</param>
         /// <returns>风险等级。</returns>
@@ -122,7 +122,7 @@ namespace BusbarCompressionSystem.Utils
         /// <returns>中文文本。</returns>
         public static string ToChineseText(RiskLevel level)
         {
-            if (level == RiskLevel.Photo) return "NG1 拍照留底不良";
+            if (level == RiskLevel.Photo) return "NG1 前检或工单核验异常";
             if (level == RiskLevel.Aoi) return "NG4 AOI不良";
             if (level == RiskLevel.High) return "NG2 高风险(不可复测)";
             if (level == RiskLevel.Low) return "NG3 低风险(可复测)";
