@@ -187,6 +187,7 @@
     <Compile Include="Utils\NgStatusRuleTable.cs" />
     <Compile Include="Utils\ShutdownWatchdog.cs" />
     <Compile Include="Utils\TvStatusTranslator.cs" />
+    <Compile Include="Utils\UploadAuditLogger.cs" />
     <Compile Include="SettingForm.xaml.cs">
       <DependentUpon>SettingForm.xaml</DependentUpon>
     </Compile>

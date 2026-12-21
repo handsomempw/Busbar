@@ -239,14 +239,17 @@ namespace BusbarCompressionSystem.ViewModel
         /// <param name="sn">当前产品序列号，用于读取同一产品的 ACW/DCW/IR 过程数据。</param>
         /// <param name="resultstr">当前 CHECK 综合判定结果，作为 MES 过程数据的最终业务结果文本。</param>
         /// <param name="uploadAllModes">true 表示按本轮测试模式上传全部期望电测过程；false 表示上传一条 AOI 过程记录。</param>
+        /// <param name="failReason">失败原因；成功时为空，供上传专用日志使用。</param>
         /// <returns>全部目标过程行写入 MES 成功时返回 true；任一目标行失败时返回 false，并写入现场日志。</returns>
         private bool SaveStandardElectricalProcessDataToMes(string stageTag, string stationCode, string machineId,
-            string partnoid, string wocode, string sn, string resultstr, bool uploadAllModes)
+            string partnoid, string wocode, string sn, string resultstr, bool uploadAllModes, out string failReason)
         {
+            failReason = string.Empty;
             List<sqlite.ElectricalTestProcessRow> rows = sqlite.GetStandardElectricalTestProcessRows(wocode, partnoid, sn);
             if (rows.Count == 0)
             {
-                writeLog($"[{stageTag}] MES过程数据上传失败，SN={sn}, WO={wocode}, 原因=本地未找到ACW/DCW/IR电测过程行", true);
+                failReason = "本地未找到本轮ACW/DCW/IR电测过程行，未上传历史数据";
+                writeLog($"[{stageTag}] MES过程数据上传失败，SN={sn}, WO={wocode}, 原因={failReason}", true);
                 return false;
             }
 
@@ -258,7 +261,8 @@ namespace BusbarCompressionSystem.ViewModel
                 .Max();
             if (latestAttemptRecordId <= 0 || latestWithstandRecordId < latestAttemptRecordId)
             {
-                writeLog($"[{stageTag}] MES过程数据上传跳过，SN={sn}, WO={wocode}, 原因=本轮未形成有效ACW/DCW记录，轮次记录ID={latestAttemptRecordId}, 最新耐压记录ID={latestWithstandRecordId}", true);
+                failReason = $"本轮未形成有效ACW/DCW记录，轮次记录ID={latestAttemptRecordId}, 最新耐压记录ID={latestWithstandRecordId}；未上传历史数据";
+                writeLog($"[{stageTag}] MES过程数据上传跳过，SN={sn}, WO={wocode}, 原因={failReason}", true);
                 return false;
             }
 
@@ -292,7 +296,8 @@ namespace BusbarCompressionSystem.ViewModel
                 sqlite.ElectricalTestProcessRow finalRow = SelectStandardFinalSnapshotRow(expectedRows);
                 if (finalRow == null)
                 {
-                    writeLog($"[{stageTag}] MES AOI过程数据上传失败，SN={sn}, WO={wocode}, 原因=本轮测试模式未找到最终AOI基础行，期望模式={string.Join(",", expectedModes.ToArray())}", true);
+                    failReason = $"本轮测试模式未找到最终AOI基础行，期望模式={string.Join(",", expectedModes.ToArray())}";
+                    writeLog($"[{stageTag}] MES AOI过程数据上传失败，SN={sn}, WO={wocode}, 原因={failReason}", true);
                     return false;
                 }
 
@@ -306,13 +311,16 @@ namespace BusbarCompressionSystem.ViewModel
                     resultstr);
 
                 string aoiStatus = !finalRow.HasTakePhoto2 ? "待检测" : (finalRow.TakePhoto2 ? "OK" : "NG");
+                if (!aoiSaveOk) failReason = $"MES AOI过程行写入失败，AOI结果={aoiStatus}";
+                else if (!allOk) failReason = "本轮期望电测过程行不完整";
                 writeLog($"[{stageTag}] MES AOI过程数据上传{(aoiSaveOk ? "成功" : "失败")}，SN={sn}, WO={wocode}, AOI结果={aoiStatus}, 结果={resultstr}", !aoiSaveOk);
                 return allOk && aoiSaveOk;
             }
 
             if (expectedRows.Count == 0)
             {
-                writeLog($"[{stageTag}] MES过程数据上传失败，SN={sn}, WO={wocode}, 原因=本轮测试模式未找到可上传电测行，期望模式={string.Join(",", expectedModes.ToArray())}", true);
+                failReason = $"本轮测试模式未找到可上传电测行，期望模式={string.Join(",", expectedModes.ToArray())}";
+                writeLog($"[{stageTag}] MES过程数据上传失败，SN={sn}, WO={wocode}, 原因={failReason}", true);
                 return false;
             }
 
@@ -325,6 +333,7 @@ namespace BusbarCompressionSystem.ViewModel
                     row.PressureMax, row.PressureAverage, row.PressureMin, row.PressureResult, row.TakePhoto2, resultstr);
 
                 writeLog($"[{stageTag}] MES过程数据上传{(saveOk ? "成功" : "失败")}，SN={sn}, WO={wocode}, 模式={row.TestMode}, TVInfo={persistedTvInfo}, 结果={resultstr}", !saveOk);
+                if (!saveOk) failReason = $"模式={row.TestMode} 的 MES 过程行写入失败";
                 allOk = allOk && saveOk;
             }
 
@@ -680,6 +689,9 @@ namespace BusbarCompressionSystem.ViewModel
                 || string.IsNullOrWhiteSpace(productInfo.WOCODE))
             {
                 writeLog($"[{stageTag}] IR点检产品码不完整，已返回{NgRiskLevel.HighProtocol}进入NG分流（FailureCode={NgFailureCodes.CommFail}）。", true);
+                UploadAuditLogger.Log(stageTag, productInfo == null ? null : productInfo.SN,
+                    productInfo == null ? null : productInfo.WOCODE, "MES过程上传", false,
+                    "IR点检产品码不完整，未上传MES过程数据");
                 SendMsgRobot(NgRiskLevel.HighProtocol);
                 return;
             }
@@ -698,6 +710,8 @@ namespace BusbarCompressionSystem.ViewModel
                     ? "本轮IR测试结果尚未形成"
                     : "本次点检扫码上下文缺失";
                 writeLog($"[{stageTag}] IR点检结算失败，SN={productInfo.SN}, WO={productInfo.WOCODE}, 原因={missingReason}，已返回{NgRiskLevel.HighProtocol}进入NG分流（FailureCode={NgFailureCodes.CommFail}）。", true);
+                UploadAuditLogger.Log(stageTag, productInfo.SN, productInfo.WOCODE, "MES过程上传", false,
+                    "IR点检结算失败：" + missingReason);
                 SendMsgRobot(NgRiskLevel.HighProtocol);
                 return;
             }
@@ -748,6 +762,13 @@ namespace BusbarCompressionSystem.ViewModel
                 writeLog($"[{stageTag}] IR点检MES留档跳过，SN={productInfo.SN}, WO={productInfo.WOCODE}, 原因=点检料号为空", true);
             }
 
+            UploadAuditLogger.Log(stageTag, productInfo.SN, productInfo.WOCODE, "本地落库", resultContext.IrProcessRowSaved,
+                resultContext.IrProcessRowSaved ? "IR点检过程行已留库" : "IR点检过程行留库失败", resultstr);
+            UploadAuditLogger.Log(stageTag, productInfo.SN, productInfo.WOCODE, "MES过程上传",
+                hasArchiveContext ? (bool?)saveOk : null,
+                hasArchiveContext ? mesArchiveStatus : "IR点检MES留档跳过：点检料号为空", resultstr);
+            UploadAuditLogger.Log(stageTag, productInfo.SN, productInfo.WOCODE, "报工", null,
+                "IR点检按设计不报工", resultstr);
             writeLog(
                 $"[{stageTag}] IR点检结算，SN={productInfo.SN}, 期望={expectedText}, 实测={actualText}, 点检={(inspectionPassed ? "通过" : "不通过")}, 机器人返回={robotMessage}, SQLite留档={(resultContext.IrProcessRowSaved ? "成功" : "失败")}, MES留档={mesArchiveStatus}",
                 !inspectionPassed || !resultContext.IrProcessRowSaved || !hasArchiveContext || !saveOk);
@@ -959,7 +980,7 @@ namespace BusbarCompressionSystem.ViewModel
                         // 压力判定逻辑：最大值不超标 且 最小值达标（确保压接到位且不过压）
                         bool PressureResult = MaxPressure <= DataModel.Processmodel.PressureParamter.Max_Pressure && MinPressure >= DataModel.Processmodel.PressureParamter.Min_Pressure;
 
-                        sqlite.UpdatePressure(DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
+                        bool inspectionPressureSaved = sqlite.UpdatePressure(DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
                             DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
                             DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
                            AveragePressure, MaxPressure, MinPressure, PressureResult);
@@ -1044,28 +1065,41 @@ namespace BusbarCompressionSystem.ViewModel
                         #region 保存过程数据到服务器
                         // 这里仍然把 ProductInfoRecords 中汇总的过程数据保存到 MES，
                         // 但不会触发报工，仅用于过程追溯和点检记录留档。
+                        string pointSn = DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN;
+                        string pointWo = DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE;
+                        bool pointUploadOk = false;
+                        string pointUploadReason = "点检产品记录为空，未上传MES过程数据";
                         if (pi != null)
                         {
                             if (isAoiInspectionSN)
                             {
                                 // CHECK1 只完成点检入口放行，AOI 实测结果由后续 CHECK2 形成。
-                                SaveAoiInspectionProcessDataToMes(
+                                pointUploadOk = SaveAoiInspectionProcessDataToMes(
                                     "CHECK1",
                                     DataModel.Settingmodel.SETTING_DATA.StationCode,
                                     DataModel.Settingmodel.SETTING_DATA.MachineID,
                                     pi,
                                     null,
                                     resultstr);
+                                pointUploadReason = pointUploadOk ? "AOI点检过程行已上传" : "AOI点检过程行上传失败";
                             }
                             else
                             {
                                 var persistedTvInfo = GetLocalizedTvStatus(pi.TVInfo);
-                                MES_ORACLE_DATABASE.MES_ORACLE_DATABASE.SaveBusBarData(
+                                pointUploadOk = MES_ORACLE_DATABASE.MES_ORACLE_DATABASE.SaveBusBarData(
                                    DataModel.Settingmodel.SETTING_DATA.StationCode, DataModel.Settingmodel.SETTING_DATA.MachineID, pi.Productinfo.PartNOID, pi.Productinfo.WOCODE, pi.Productinfo.SN,
                                     pi.TakePhoto1, pi.Res, pi.TVMaxVoltage, pi.DCStableMaxVoltage, pi.TVMaxCurrent, pi.TVMeterID, persistedTvInfo, pi.TVResult,
                                     pi.Pressure_Max, pi.Pressure_Average, pi.Pressure_Min, pi.Pressure_Result, pi.AppearanceInspection, resultstr);
+                                pointUploadReason = pointUploadOk ? "点检过程行已上传" : "点检过程行上传失败";
                             }
                         }
+                        if (pi == null) writeLog($"[点检CHECK1] {pointUploadReason}，SN={pointSn}", true);
+                        UploadAuditLogger.Log("点检CHECK1", pointSn, pointWo, "本地落库", inspectionPressureSaved,
+                            inspectionPressureSaved ? "点检压力落库成功（判定列按设计不写）" : "点检压力落库失败", resultstr);
+                        UploadAuditLogger.Log("点检CHECK1", pointSn, pointWo, "MES过程上传", pointUploadOk,
+                            pointUploadReason, resultstr);
+                        UploadAuditLogger.Log("点检CHECK1", pointSn, pointWo, "报工", null,
+                            "点检按设计不报工", resultstr);
                         #endregion
                         // 点检SN码不进行报工，跳过 report 调用
 
@@ -1213,31 +1247,53 @@ namespace BusbarCompressionSystem.ViewModel
                         }
 
                         // 先登记本轮隔离依据，避免 MES 等待或机器人取走产品后重扫早于本地记录。
-                        PersistCheckOutcome(
+                        bool persistOk = PersistCheckOutcome(
                             judgement,
                             tvOverride,
                             DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
                             DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
                             DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
                             "CHECK1");
+                        string check1Sn = DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN;
+                        string check1Wo = DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE;
+                        string check1AoiPoints = judgement == null ? null : judgement.AoiNgPoints;
+                        UploadAuditLogger.Log("CHECK1", check1Sn, check1Wo, "本地落库", persistOk,
+                            persistOk ? "判定列已写入" : "判定列写入失败，详见数据库异常日志", resultstr, check1AoiPoints);
 
                         #region 过程上传与报工
                         try
                         {
                             if (NgStationRouting.ShouldUploadProcess(MSG, reachedAoiEntry && !isAoiOnlyMode))
-                                SaveStandardElectricalProcessDataToMes(
-                                    "CHECK1",
-                                    DataModel.Settingmodel.SETTING_DATA.StationCode,
-                                    DataModel.Settingmodel.SETTING_DATA.MachineID,
-                                    DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
-                                    DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
-                                    DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
-                                    resultstr,
-                                    uploadAllModes: true);
+                            {
+                                string mesFailReason;
+                                bool mesOk;
+                                try
+                                {
+                                    mesOk = SaveStandardElectricalProcessDataToMes(
+                                        "CHECK1",
+                                        DataModel.Settingmodel.SETTING_DATA.StationCode,
+                                        DataModel.Settingmodel.SETTING_DATA.MachineID,
+                                        DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
+                                        check1Wo,
+                                        check1Sn,
+                                        resultstr,
+                                        uploadAllModes: true,
+                                        failReason: out mesFailReason);
+                                }
+                                catch (Exception ex)
+                                {
+                                    // 只补专用日志，随后按原方式抛出：finally 报工与外层异常处置均保持原样。
+                                    UploadAuditLogger.Log("CHECK1", check1Sn, check1Wo, "MES过程上传", false,
+                                        "上传异常：" + ex.Message, resultstr, check1AoiPoints);
+                                    throw;
+                                }
+                                UploadAuditLogger.Log("CHECK1", check1Sn, check1Wo, "MES过程上传", mesOk,
+                                    mesOk ? "本轮过程行已上传" : mesFailReason, resultstr, check1AoiPoints);
+                            }
                         }
                         finally
                         {
-                            report(ss[1], ss[0], resultstr);
+                            report(ss[1], ss[0], resultstr, "CHECK1", check1AoiPoints);
                         }
                         #endregion
 
@@ -1393,28 +1449,42 @@ namespace BusbarCompressionSystem.ViewModel
                         #region 保存过程数据到服务器
                         // 点检场景下，同样把综合判定后的一条完整过程数据写入 MES，
                         // 便于区分「正式生产」与「点检」记录，且不触发报工。
+                        string point2Sn = DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN;
+                        string point2Wo = DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE;
+                        string point2AoiPoints = isAoiInspectionSN ? BuildAoiNgPointList() : null;
+                        bool point2UploadOk = false;
+                        string point2UploadReason = "点检产品记录为空，未上传MES过程数据";
                         if (pi != null)
                         {
                             if (isAoiInspectionSN)
                             {
                                 bool aoiResult = isAoiNGInspection ? AreAllAoiJudgingToolsCompleteAndOk() : pi.AppearanceInspection;
-                                SaveAoiInspectionProcessDataToMes(
+                                point2UploadOk = SaveAoiInspectionProcessDataToMes(
                                     "CHECK2",
                                     DataModel.Settingmodel.SETTING_DATA.StationCode2,
                                     DataModel.Settingmodel.SETTING_DATA.MachineID,
                                     pi,
                                     aoiResult,
                                     resultstr);
+                                point2UploadReason = point2UploadOk ? "AOI点检过程行已上传" : "AOI点检过程行上传失败";
                             }
                             else
                             {
                                 var persistedTvInfo = GetLocalizedTvStatus(pi.TVInfo);
-                                MES_ORACLE_DATABASE.MES_ORACLE_DATABASE.SaveBusBarData(
+                                point2UploadOk = MES_ORACLE_DATABASE.MES_ORACLE_DATABASE.SaveBusBarData(
                                 DataModel.Settingmodel.SETTING_DATA.StationCode2, DataModel.Settingmodel.SETTING_DATA.MachineID, pi.Productinfo.PartNOID, pi.Productinfo.WOCODE, pi.Productinfo.SN,
                                 pi.TakePhoto1, pi.Res, pi.TVMaxVoltage, pi.DCStableMaxVoltage, pi.TVMaxCurrent, pi.TVMeterID, persistedTvInfo, pi.TVResult,
                                 pi.Pressure_Max, pi.Pressure_Average, pi.Pressure_Min, pi.Pressure_Result, pi.AppearanceInspection, resultstr);
+                                point2UploadReason = point2UploadOk ? "点检过程行已上传" : "点检过程行上传失败";
                             }
                         }
+                        if (pi == null) writeLog($"[点检CHECK2] {point2UploadReason}，SN={point2Sn}", true);
+                        UploadAuditLogger.Log("点检CHECK2", point2Sn, point2Wo, "本地落库", null,
+                            "CHECK2点检无本地落库动作（判定列按设计不写）", resultstr, point2AoiPoints);
+                        UploadAuditLogger.Log("点检CHECK2", point2Sn, point2Wo, "MES过程上传", point2UploadOk,
+                            point2UploadReason, resultstr, point2AoiPoints);
+                        UploadAuditLogger.Log("点检CHECK2", point2Sn, point2Wo, "报工", null,
+                            "点检按设计不报工", resultstr, point2AoiPoints);
                         #endregion
                         // 点检SN码不进行报工，跳过 report2 调用
 
@@ -1515,13 +1585,17 @@ namespace BusbarCompressionSystem.ViewModel
                         }
 
                         // 先登记本轮隔离依据，避免 MES 等待或机器人取走产品后重扫早于本地记录。
-                        PersistCheckOutcome(
+                        bool persistOk2 = PersistCheckOutcome(
                             judgement2,
                             tvOverride,
                             DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
                             DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
                             DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
                             "CHECK2");
+                        string check2Sn = DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN;
+                        string check2Wo = DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE;
+                        UploadAuditLogger.Log("CHECK2", check2Sn, check2Wo, "本地落库", persistOk2,
+                            persistOk2 ? "判定列已写入" : "判定列写入失败，详见数据库异常日志", resultstr, check2AoiPoints);
 
                         writeLog($"数据校验2->结果:{resultstr}");
                         #region 过程上传与报工
@@ -1529,22 +1603,36 @@ namespace BusbarCompressionSystem.ViewModel
                         {
                             SendMsgRobot(MSG);
                             if (NgStationRouting.ShouldUploadProcess(MSG, false))
-                                SaveStandardElectricalProcessDataToMes(
-                                    "CHECK2",
-                                    DataModel.Settingmodel.SETTING_DATA.StationCode2,
-                                    DataModel.Settingmodel.SETTING_DATA.MachineID,
-                                    DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
-                                    DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
-                                    DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
-                                    resultstr,
-                                    uploadAllModes: false);
+                            {
+                                string mesFailReason;
+                                bool mesOk;
+                                try
+                                {
+                                    mesOk = SaveStandardElectricalProcessDataToMes(
+                                        "CHECK2",
+                                        DataModel.Settingmodel.SETTING_DATA.StationCode2,
+                                        DataModel.Settingmodel.SETTING_DATA.MachineID,
+                                        DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
+                                        check2Wo,
+                                        check2Sn,
+                                        resultstr,
+                                        uploadAllModes: false,
+                                        failReason: out mesFailReason);
+                                }
+                                catch (Exception ex)
+                                {
+                                    // 只补专用日志，随后按原方式抛出：finally 报工与外层异常处置均保持原样。
+                                    UploadAuditLogger.Log("CHECK2", check2Sn, check2Wo, "MES过程上传", false,
+                                        "上传异常：" + ex.Message, resultstr, check2AoiPoints);
+                                    throw;
+                                }
+                                UploadAuditLogger.Log("CHECK2", check2Sn, check2Wo, "MES过程上传", mesOk,
+                                    mesOk ? "本轮AOI过程行已上传" : mesFailReason, resultstr, check2AoiPoints);
+                            }
                         }
                         finally
                         {
-                            report2(
-                                DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
-                                DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
-                                resultstr);
+                            report2(check2Wo, check2Sn, resultstr, "CHECK2", check2AoiPoints);
                         }
                         #endregion
 
@@ -1576,7 +1664,7 @@ namespace BusbarCompressionSystem.ViewModel
 
 
 
-        private bool report(string wocode, string sn, string result)
+        private bool report(string wocode, string sn, string result, string stage = null, string aoiPoints = null)
         {
             try
             {
@@ -1591,6 +1679,8 @@ namespace BusbarCompressionSystem.ViewModel
                         DataModel.Settingmodel.SETTING_DATA.StandardCode,
                         out failMessage);
 
+                UploadAuditLogger.Log(stage ?? "CHECK1", sn, wocode, "报工", r,
+                    r ? "报工成功" : failMessage, result, aoiPoints);
                 if (r)
                 {
                     writeLog($"{sn}:{result};报工:True");
@@ -1604,13 +1694,15 @@ namespace BusbarCompressionSystem.ViewModel
             }
             catch (Exception ex)
             {
+                UploadAuditLogger.Log(stage ?? "CHECK1", sn, wocode, "报工", false,
+                    "报工异常：" + ex.Message, result, aoiPoints);
                 writeLog($"{sn}:{result};报工:False(程序异常)");
                 writeError($"报工程序异常: SN={sn}, 工单={wocode}, 异常={ex.Message}");
                 HandleReportWorkFailure(sn, ex.Message);
                 return false;
             }
         }
-        private bool report2(string wocode, string sn, string result)
+        private bool report2(string wocode, string sn, string result, string stage = null, string aoiPoints = null)
         {
             try
             {
@@ -1625,6 +1717,8 @@ namespace BusbarCompressionSystem.ViewModel
                         DataModel.Settingmodel.SETTING_DATA.StandardCode2,
                         out failMessage);
 
+                UploadAuditLogger.Log(stage ?? "CHECK2", sn, wocode, "报工", r,
+                    r ? "报工成功" : failMessage, result, aoiPoints);
                 if (r)
                 {
                     writeLog($"{sn}:{result};报工2:True");
@@ -1638,6 +1732,8 @@ namespace BusbarCompressionSystem.ViewModel
             }
             catch (Exception ex)
             {
+                UploadAuditLogger.Log(stage ?? "CHECK2", sn, wocode, "报工", false,
+                    "报工异常：" + ex.Message, result, aoiPoints);
                 writeLog($"{sn}:{result};报工2:False(程序异常)");
                 writeError($"报工2程序异常: SN={sn}, 工单={wocode}, 异常={ex.Message}");
                 HandleReportWorkFailure(sn, ex.Message);

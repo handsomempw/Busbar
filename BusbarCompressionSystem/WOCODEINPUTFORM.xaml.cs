@@ -84,7 +84,7 @@ namespace BusbarCompressionSystem
 
         /// <summary>
         /// 按生产批号从 MES 获取规格和电测工艺参数，完成测试模式、交流/直流必填项校验后下发到可用设备。
-        /// 同时读取工艺参数「测试次数」写入运行态入口上限；缺参或无效时日志告警并回退默认 5 次。
+        /// 同时读取工艺参数「测试次数」写入运行态入口上限；下发开始先清零，缺参或无效保持 0（扫码禁止进站）。
         /// 普通部署与双Y部署共用该入口；校验失败时保留当前运行参数，并向操作员提示具体缺项和维护责任人。
         /// 测试次数仅约束普通产品入口累计，点检标准件流程不受该参数影响。
         /// </summary>
@@ -95,6 +95,11 @@ namespace BusbarCompressionSystem
             try
             {
                 string batchNo = (vml.Main.DataModel.Processmodel.wocodeinputstr ?? string.Empty).Trim();
+
+                // 下发开始即清零，消除“新批号 + 上一批上限”的时序窗口；任何提前失败都保持 0。
+                vml.Main.DataModel.Processmodel.RetestEntryLimit = 0;
+                vml.Main.ClearRetestScanNoticeCache();
+
                 if (string.IsNullOrWhiteSpace(batchNo))
                 {
                     MessageBoxX.Show(
@@ -913,31 +918,47 @@ namespace BusbarCompressionSystem
 
         /// <summary>
         /// 将 MES「测试次数」写入当前工单运行态入口上限。
-        /// 有有效正整数时按工艺值生效；缺参或无法解析时写告警日志并回退默认 5 次。
+        /// 只有有效正整数按工艺值生效；缺参、解析失败、明确 0、负数全部写 0（扫码禁止普通产品进站）。
         /// 该上限只约束普通产品 AOI/电测入口累计，点检标准件流程不读取本结果。
         /// </summary>
         /// <param name="retestCountParams">按测试次数业务键和现场字段映射筛选后的 MES 参数集合。</param>
         /// <param name="batchNo">当前下发批号，用于操作员日志追溯。</param>
         private void ApplyRetestEntryLimitFromMes(IEnumerable<MESAutoLineClient.Model.EquipmentSettingParameter> retestCountParams, string batchNo)
         {
-            int defaultLimit = MainViewModel.DefaultRetestEntryLimit;
+            int noLimit = MainViewModel.DefaultRetestEntryLimit;
             var param = retestCountParams?.FirstOrDefault();
             if (param == null)
             {
-                vml.Main.DataModel.Processmodel.RetestEntryLimit = defaultLimit;
+                vml.Main.DataModel.Processmodel.RetestEntryLimit = noLimit;
                 vml.Main.writeLog(
-                    $"[参数下发] 批号 {batchNo} 缺少“测试次数”，已使用默认上限 {defaultLimit} 次",
+                    $"[参数下发] 批号 {batchNo} 缺少“测试次数”，上限置 0，普通产品扫码将被拦截",
                     true);
                 return;
             }
 
             string raw = Convert.ToString(param.TargetValue)?.Trim();
             int limit;
-            if (!int.TryParse(raw, out limit) || limit <= 0)
+            if (!int.TryParse(raw, out limit))
             {
-                vml.Main.DataModel.Processmodel.RetestEntryLimit = defaultLimit;
+                vml.Main.DataModel.Processmodel.RetestEntryLimit = noLimit;
                 vml.Main.writeLog(
-                    $"[参数下发] 批号 {batchNo} 的“测试次数”无效：{raw}，已使用默认上限 {defaultLimit} 次",
+                    $"[参数下发] 批号 {batchNo} 的“测试次数”解析失败：{raw}，上限置 0，普通产品扫码将被拦截",
+                    true);
+                return;
+            }
+
+            if (limit == 0)
+            {
+                vml.Main.DataModel.Processmodel.RetestEntryLimit = noLimit;
+                vml.Main.writeLog($"[参数下发] 批号 {batchNo} 工艺明确下发“测试次数=0”，普通产品扫码将被拦截", true);
+                return;
+            }
+
+            if (limit < 0)
+            {
+                vml.Main.DataModel.Processmodel.RetestEntryLimit = noLimit;
+                vml.Main.writeLog(
+                    $"[参数下发] 批号 {batchNo} 的“测试次数”为负数：{raw}，上限置 0，普通产品扫码将被拦截",
                     true);
                 return;
             }

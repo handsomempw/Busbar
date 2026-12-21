@@ -106,7 +106,9 @@ namespace BusbarCompressionSystem.Utils
             get { return NgRiskLevel.ToCheckCode(Risk); }
         }
 
-        /// <summary>MES errorDesc 里的 AOI 首个点位（客户口径：MES 只报首个点位）。</summary>
+        /// <summary>
+        /// AOI 点位串中的首个点位，仅供旧查询/日志兼容；MES 报文已改用 <see cref="AoiNgPoints"/> 全量串。
+        /// </summary>
         public string PrimaryAoiPoint
         {
             get
@@ -306,12 +308,25 @@ namespace BusbarCompressionSystem.Utils
         {
             // TODO(D3): 按 tests/NG-operations.md 将模式完整性和原整数码合入一次工单快照判定。
             if (checkCode == 1 && !judgement.HasFailure)
-                return Classify(new NgJudgementInput { PersistedFailureCode = NgFailureCodes.CheckFailed });
+                return WithAoiPoints(
+                    Classify(new NgJudgementInput { PersistedFailureCode = NgFailureCodes.CheckFailed }), judgement);
             if (!trusted || checkCode == 0) return judgement;
             if (!judgement.HasFailure || (judgement.Risk == RiskLevel.Aoi && (checkCode == 2 || checkCode == 3)
                 && judgement.FailureCode != NgFailureCodes.AoiLimit))
-                return ClassifyFromCheckCode(checkCode, "CHECK", "综合校验未通过");
+                return WithAoiPoints(
+                    ClassifyFromCheckCode(checkCode, "CHECK", "综合校验未通过"), judgement);
             return judgement;
+        }
+
+        /// <summary>
+        /// 综合校验替换判定后继续携带原判定的 AOI 全量点位。
+        /// AOI 不良叠加压力为空等混合场景会被整数码覆盖主因，若不保留点位，MES 文案和本地 FAILURE_NAME 都会丢点位。
+        /// </summary>
+        private static NgJudgement WithAoiPoints(NgJudgement replaced, NgJudgement source)
+        {
+            if (replaced != null && source != null && !string.IsNullOrEmpty(source.AoiNgPoints))
+                replaced.AoiNgPoints = source.AoiNgPoints;
+            return replaced;
         }
 
         /// <summary>原校验有不良而分类器缺少主因时保留原分流，避免归档为空。</summary>

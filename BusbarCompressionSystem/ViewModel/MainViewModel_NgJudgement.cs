@@ -100,7 +100,7 @@ namespace BusbarCompressionSystem.ViewModel
         /// <summary>
         /// 把判定结果写到机器人回包与 MES 文案上。
         /// 注意：判定以内存结果为准，报工/落库失败不改判。
-        /// AOI 不良时 MES 只报首个点位（客户口径），全量点位由落库的 FAILURE_NAME 承载。
+        /// AOI 不良点位全量进入 MES 文案第三段；主因非 AOI 时以 ;AOI= 追加，不再丢弃点位。
         /// </summary>
         /// <param name="judgement">判定结果。</param>
         /// <param name="msg">机器人回包，被改写为 OK / NG1 / NG2 / NG3 / NG4。</param>
@@ -121,11 +121,15 @@ namespace BusbarCompressionSystem.ViewModel
             msg = judgement.ProtocolString;
             resultstr = judgement.MesErrorDesc;   // 例：NG2|TV_BREAKDOWN|击穿
 
-            // AOI 不良：MES 只报首个点位，避免 errorDesc 过长被 MES 侧截断
-            if (string.Equals(judgement.FailureCode, NgFailureCodes.AoiNg, StringComparison.OrdinalIgnoreCase)
-                && !string.IsNullOrEmpty(judgement.PrimaryAoiPoint))
+            // AOI 不良：MES 第三段上报全部点位（按工具 Index 升序、按点位名去重后的逗号列表）。
+            // 主因为 AOI_NG 时沿用“等级|AOI_NG|点位列表”格式；
+            // 混合主因（耐压/阻值/压力为主）时保留原三段并以 ;AOI=点位列表 追加，避免丢点位。
+            string aoiPoints = judgement.AoiNgPoints;
+            if (!string.IsNullOrEmpty(aoiPoints))
             {
-                resultstr = judgement.ProtocolString + "|" + judgement.FailureCode + "|" + judgement.PrimaryAoiPoint;
+                resultstr = string.Equals(judgement.FailureCode, NgFailureCodes.AoiNg, StringComparison.OrdinalIgnoreCase)
+                    ? judgement.ProtocolString + "|" + judgement.FailureCode + "|" + aoiPoints
+                    : judgement.MesErrorDesc + ";AOI=" + aoiPoints;
             }
 
             writeLog($"[{stageTag}] 判定出口，回包={msg}，MES文案={resultstr}，点检={isInspection}", false);
@@ -207,13 +211,15 @@ namespace BusbarCompressionSystem.ViewModel
         {
             if (judgement == null) return false;
             string code = judgement.HasFailure ? judgement.FailureCode : null;
-            // AOI 不良把全量点位串落到 FAILURE_NAME，供查询外挂追溯（MES 只收首个点位）
-            string name = judgement.HasFailure
-                ? (string.Equals(judgement.FailureCode, NgFailureCodes.AoiNg, StringComparison.OrdinalIgnoreCase)
-                    && !string.IsNullOrEmpty(judgement.AoiNgPoints)
-                        ? judgement.AoiNgPoints
-                        : judgement.FailureName)
-                : null;
+            string name = judgement.HasFailure ? judgement.FailureName : null;
+            // AOI 不良点位全量落 FAILURE_NAME：主因为 AOI_NG 时保持原有“点位串”格式；
+            // 混合主因时以 ;AOI= 追加，保证查询外挂仍能取到全部 AOI 点位。
+            if (judgement.HasFailure && !string.IsNullOrEmpty(judgement.AoiNgPoints))
+            {
+                name = string.Equals(judgement.FailureCode, NgFailureCodes.AoiNg, StringComparison.OrdinalIgnoreCase)
+                    ? judgement.AoiNgPoints
+                    : (string.IsNullOrEmpty(name) ? "AOI=" + judgement.AoiNgPoints : name + ";AOI=" + judgement.AoiNgPoints);
+            }
             return SaveCheckClassification(wocode, partnoid, sn, stageTag, code, judgement.Risk, name);
         }
 
@@ -265,7 +271,7 @@ namespace BusbarCompressionSystem.ViewModel
         }
 
         /// <summary>
-        /// 汇总本轮所有判 NG / NG2 的判定工具，按工具序号升序输出 "工具名NG" 列表。
+        /// 汇总本轮所有判 NG / NG2 的判定工具，按工具序号升序输出 "工具名NG" 列表，并按点位名去重。
         /// 客户决策 7：点位名格式 {触发指令}-{工具序号}（如 A1-5）；报工格式 A1-5NG。
         /// 工具名为空时用 Command-Index 兜底，避免报工出现裸 "NG"。
         /// 只读工具状态，绝不修改（复用现有 <see cref="IsAoiNgInspectionDetectStatus"/> 的「检出不良」口径）。
@@ -286,6 +292,8 @@ namespace BusbarCompressionSystem.ViewModel
                             : t.Name.Trim();
                         return name + "NG";
                     })
+                    // 按点位名去重（忽略大小写），保留 Index 升序下首次出现的位置。
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList();
 
                 return points.Count == 0 ? string.Empty : string.Join(",", points.ToArray());

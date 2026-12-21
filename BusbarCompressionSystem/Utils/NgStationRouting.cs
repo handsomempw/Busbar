@@ -22,13 +22,17 @@ namespace BusbarCompressionSystem.Utils
             return NgFailureClassifier.Classify(new NgJudgementInput { PersistedFailureCode = code });
         }
 
-        /// <summary>标准产品均报工。只有已进入电测的 NG1 才上传本轮电测过程，避免误取历史行。</summary>
-        /// <param name="protocol">CHECK 最终回包。</param>
-        /// <param name="reachedAoiEntry">本轮电测通过后已执行 AOI 入口核验。</param>
-        /// <returns>是否调用过程数据上传，与报工独立。</returns>
+        /// <summary>
+        /// CHECK 出口一律尝试过程数据上传，NG1 不再跳过。
+        /// 本轮边界由 SaveStandardElectricalProcessDataToMes 的“本轮最新尝试记录ID”保证：
+        /// 本轮没有电测行时直接返回失败并写专用日志，不会误取历史行。
+        /// </summary>
+        /// <param name="protocol">CHECK 最终回包，保留参数以兼容现有调用点。</param>
+        /// <param name="reachedAoiEntry">是否进入 AOI 入口，保留参数以兼容现有调用点。</param>
+        /// <returns>恒为 true。</returns>
         public static bool ShouldUploadProcess(string protocol, bool reachedAoiEntry)
         {
-            return protocol != NgRiskLevel.PhotoProtocol || reachedAoiEntry;
+            return true;
         }
     }
 }

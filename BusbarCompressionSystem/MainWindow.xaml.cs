@@ -693,11 +693,9 @@ namespace BusbarCompressionSystem
                         $"授权人={window.VerifyInfo.AuthorizerName}({window.VerifyInfo.AuthorizerNo}), 权限等级={window.VerifyInfo.PrivilegeLevel}, 有效期={authSetting.PeriodMinutes}分钟, 原因=AOI工具编辑与参数修改");
 
                     string periodTip = authSetting.PeriodMinutes > 0 ? $"（有效期 {authSetting.PeriodMinutes} 分钟）" : string.Empty;
-                    int retestLimit = vml.Main.DataModel.Processmodel.RetestEntryLimit > 0
-                        ? vml.Main.DataModel.Processmodel.RetestEntryLimit
-                        : MainViewModel.DefaultRetestEntryLimit;
+                    int retestLimit = vml.Main.DataModel.Processmodel.RetestEntryLimit;
                     NoticeBox.Show(
-                        $"动态密码验证通过，已开启编辑权限{periodTip}\r\n当前测试次数上限 {retestLimit} 次（由工艺参数下发，点检不受限）",
+                        $"动态密码验证通过，已开启编辑权限{periodTip}\r\n当前测试次数上限 {retestLimit} 次（由工艺参数下发，未下发有效参数时为 0，点检不受限）",
                         "提示",
                         MessageBoxIcon.Success,
                         true,
@@ -750,11 +748,9 @@ namespace BusbarCompressionSystem
 
             DynamicPasswordAuditLogger.Write(settingModel.PermissionAuditId, "授权开启", "方式=本地开发调试, 授权人=开发调试");
             vml.Main.writeLog("[动态密码][开发调试] 已启用本地 AOI 编辑权限：开发配置已开启，当前 DEBUG 会话使用本地授权", true);
-            int retestLimit = vml.Main.DataModel.Processmodel.RetestEntryLimit > 0
-                ? vml.Main.DataModel.Processmodel.RetestEntryLimit
-                : MainViewModel.DefaultRetestEntryLimit;
+            int retestLimit = vml.Main.DataModel.Processmodel.RetestEntryLimit;
             NoticeBox.Show(
-                $"Debug 调试会话已启用本地编辑权限\r\n当前测试次数上限 {retestLimit} 次（由工艺参数下发，点检不受限）",
+                $"Debug 调试会话已启用本地编辑权限\r\n当前测试次数上限 {retestLimit} 次（由工艺参数下发，未下发有效参数时为 0，点检不受限）",
                 "提示",
                 MessageBoxIcon.Info,
                 true,

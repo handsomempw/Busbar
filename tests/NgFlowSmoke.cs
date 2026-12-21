@@ -91,7 +91,7 @@ internal static class NgFlowSmoke
             if (sn=="PHOTO")
             {
                 Check(code==1 && row.TerminalStatus==null && string.IsNullOrEmpty(row.TvInfo)
-                    && !sqlite.HasPassedPrecheck("ROUTE","P",sn) && !NgStationRouting.ShouldUploadProcess(result.ProtocolString,false), "前检失败只报工，跳过电测过程上传");
+                    && !sqlite.HasPassedPrecheck("ROUTE","P",sn) && NgStationRouting.ShouldUploadProcess(result.ProtocolString,false), "前检失败仍尝试上传过程数据，本轮边界由上传层保证");
                 Check(sqlite.ReadString("SELECT COUNT(*) FROM RetestEntryCounter WHERE SN='PHOTO'",sqlite.CheckDataBase("ROUTE","P",sn))=="0","拍照失败免计数");
             }
             string expected = sn=="PHOTO"?"NG1":sn=="ZERO"?"NG2":sn=="NOPRESSURE"?"NG3":sn=="GOOD"?"OK":"NG4";
@@ -129,7 +129,7 @@ internal static class NgFlowSmoke
             Check(entry == sqlite.EntryDecision.Unavailable, scope + " 故障注入");
             var j = NgStationRouting.ResolveAoiEntry(entry);
             Check(j.MesErrorDesc == "NG1|CHECK_FAILED|数据库核验失败"
-                && NgStationRouting.ShouldUploadProcess(j.ProtocolString,aoi) == aoi, scope + " 核验失败报工 " + j);
+                && NgStationRouting.ShouldUploadProcess(j.ProtocolString,aoi), scope + " 核验失败仍尝试上传过程数据 " + j);
             sqlite.NgJudgementRow row;
             Check(sqlite.UpdateFailureClassification("ROUTE","P",sn,j.FailureCode,j.ProtocolString,j.FailureName)
                 && sqlite.TryLoadNgJudgementRow("ROUTE","P",sn,out row) && row.RiskLevel == "NG1"

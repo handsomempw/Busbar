@@ -26,6 +26,7 @@ using System.Threading;
 using System.Text;
 using HalconDotNet;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Windows.Interop;
 using System.Windows.Media.Imaging;
@@ -125,10 +126,11 @@ namespace BusbarCompressionSystem.ViewModel
         public DataModel DataModel { get; set; } = new DataModel();
 
         /// <summary>
-        /// MES 工艺参数「测试次数」缺失或无效时的默认入口上限（次）。
-        /// AOI 与电测各自按工单、SN 独立累计；点检标准件不使用该默认值。
+        /// 未下发有效 MES 工艺参数「测试次数」时的入口上限（次）。
+        /// 固定为 0：普通产品扫码即禁止进站，不再回退到任何正数默认值。
+        /// AOI 与电测各自按工单、SN 独立累计；点检标准件不使用该上限。
         /// </summary>
-        public const int DefaultRetestEntryLimit = 5;
+        public const int DefaultRetestEntryLimit = 0;
 
         private const string AoiRetestScope = "AOI";
         private const string ElectricalRetestScope = "ELECTRICAL";
@@ -167,9 +169,9 @@ namespace BusbarCompressionSystem.ViewModel
         }
 
         /// <summary>
-        /// 读取当前工单已下发的复测入口上限；运行态无效时回退到默认 5 次。
+        /// 读取当前工单已下发的复测入口上限；未下发或无效时统一为 0（禁止普通产品进站）。
         /// </summary>
-        /// <returns>普通产品每个工单、每个 SN、每个检测类别允许的入口次数。</returns>
+        /// <returns>普通产品每个工单、每个 SN、每个检测类别允许的入口次数；0 表示未下发有效参数。</returns>
         private int GetRetestEntryLimit()
         {
             int limit = DataModel?.Processmodel?.RetestEntryLimit ?? DefaultRetestEntryLimit;
@@ -212,6 +214,82 @@ namespace BusbarCompressionSystem.ViewModel
                 sqlite.WriteErrorLog("[复测入口]" + stageName, $"类别={processScope}，原因={reason}", normalizedSn, normalizedWoCode);
             writeLog($"[复测入口][{stageName}] SN={normalizedSn}，工单={normalizedWoCode}，{reason}", decision != sqlite.EntryDecision.Allowed);
             return decision;
+        }
+
+        /// <summary>
+        /// 扫码阶段“测试次数未下发”提示的去重键；按 SN+原因保留十分钟，避免连续扫码刷屏。
+        /// 参数下发开始时统一清空，允许新一轮参数问题重新提示。
+        /// </summary>
+        private static readonly ConcurrentDictionary<string, DateTime> _retestScanNoticeKeys =
+            new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// 参数下发开始或下发完成时清除扫码拦截提示去重记录。
+        /// </summary>
+        public void ClearRetestScanNoticeCache()
+        {
+            _retestScanNoticeKeys.Clear();
+        }
+
+        /// <summary>
+        /// 普通产品扫码进站的复测次数只读预检。
+        /// 只判断“是否已下发有效测试次数”，不读计数表、不计数、不落库、不产生 NG2 锁定；
+        /// 点检标准件直接豁免；双Y仅电测扫码不调用本预检，沿用其独立流程。
+        /// 上限大于 0 时放行，等于 0 时由调用方按既有扫码失败协议反馈 PLC。
+        /// </summary>
+        /// <param name="sn">已完成身份与工单校验的产品 SN。</param>
+        /// <param name="contextTag">扫码来源，用于日志区分自动、手动、联动、双Y。</param>
+        /// <param name="error">拦截原因；放行时为空。</param>
+        /// <returns>允许进站返回 true；未下发有效测试次数返回 false。</returns>
+        private bool TryPassRetestLimitAtScan(string sn, string contextTag, out string error)
+        {
+            error = string.Empty;
+            string normalizedSn = (sn ?? string.Empty).Trim();
+            if (IsInspectionSn(normalizedSn)) return true;
+
+            int limit = GetRetestEntryLimit();
+            if (limit > 0) return true;
+
+            error = "未下发有效测试次数（测试次数=0），禁止进站";
+            writeLog($"[{contextTag}] SN={normalizedSn}，{error}；未写PLC产品码、未建本地账、未计数、未落NG2", true);
+            ShowRetestLimitScanNotice(normalizedSn, "测试次数=0");
+            return false;
+        }
+
+        /// <summary>
+        /// 弹出“未下发有效测试次数”临时提示：非模态、定时关闭、按 SN+原因去重。
+        /// 通过 BeginInvoke 投递 UI 线程，不阻塞 PLC/扫码线程；任何异常均被吞掉，不影响生产流程。
+        /// </summary>
+        private void ShowRetestLimitScanNotice(string sn, string reason)
+        {
+            string key = (sn ?? string.Empty) + "|" + reason;
+            DateTime nowUtc = DateTime.UtcNow;
+            foreach (string oldKey in _retestScanNoticeKeys.Keys.ToArray())
+            {
+                DateTime marked;
+                if (_retestScanNoticeKeys.TryGetValue(oldKey, out marked)
+                    && (nowUtc - marked).TotalMinutes > 10)
+                {
+                    DateTime ignored;
+                    _retestScanNoticeKeys.TryRemove(oldKey, out ignored);
+                }
+            }
+            if (!_retestScanNoticeKeys.TryAdd(key, nowUtc)) return;
+
+            try
+            {
+                var dispatcher = App.Current?.Dispatcher;
+                if (dispatcher == null || dispatcher.HasShutdownStarted) return;
+                dispatcher.BeginInvoke(new Action(() =>
+                {
+                    try
+                    {
+                        NoticeBox.Show("未下发有效测试次数，禁止进站", "测试次数", MessageBoxIcon.Warning, true, 5000);
+                    }
+                    catch { }
+                }));
+            }
+            catch { }
         }
 
         /// <summary>
@@ -745,7 +823,7 @@ namespace BusbarCompressionSystem.ViewModel
         /// <param name="snstr">扫码器读取到的原始条码。</param>
         /// <param name="plcSnAddress">扫码成功后写入 PLC 的 D 寄存器地址，内容格式为 SN;WOCODE。</param>
         /// <param name="stationIndex">调用方所属工位，用于日志和双Y界面行归属。</param>
-        /// <param name="beginDualYProductSession">双Y仅电测模式扫码成功后开始工位测试会话并刷新工位卡片。</param>
+        /// <param name="beginDualYProductSession">双Y仅电测模式扫码成功后开始工位测试会话并刷新工位卡片；该模式不参与复测次数准入预检。</param>
         /// <param name="plcWriteRequired">PLC 写码作为扫码放行条件时传 true，适用于 D950 等双Y进站链路。</param>
         /// <param name="contextTag">日志中的流程名称。</param>
         /// <returns>业务失败原因；空字符串表示扫码业务已完成。</returns>
@@ -868,7 +946,19 @@ namespace BusbarCompressionSystem.ViewModel
                     writeLog($"========== 扫码处理失败（混批错误）==========", true);
                     return $"混批错误！禁止不同规格产品混合作业\n当前规格: {DataModel.Processmodel.PartNOID}\n扫码规格: {partnoid}";
                 }
-                
+
+                // 双Y仅电测沿用独立扫码/会话/PLC反馈口径，不参与普通产品复测次数准入，保持原有扫码、建账、会话和反馈逻辑。
+                // 标准线自动/手动扫码在身份/工单校验通过后、写PLC产品码与本地建账之前只读检查测试次数；
+                // 点检 SN 由 TryPassRetestLimitAtScan 内部豁免；拦截时由调用方按既有扫码失败值反馈 PLC。
+                if (!beginDualYProductSession)
+                {
+                    string retestScanError;
+                    if (!TryPassRetestLimitAtScan(sn, contextTag, out retestScanError))
+                    {
+                        return retestScanError;
+                    }
+                }
+
                 // 写入PLC和数据库
                 bool plcWriteOk = PLC_Writestring(plcSnAddress.ToString(), $"{sn};{wocode}");
                 writeLog($"[{contextTag}] 写入PLC地址 D{plcSnAddress}: {(plcWriteOk ? "成功" : "失败")} | {sn};{wocode}");
@@ -1039,6 +1129,14 @@ namespace BusbarCompressionSystem.ViewModel
                 writeLog($"  - 产品SN: {sn}", true);
                 writeLog($"  - 工单号: {wocode}", true);
                 return $"混批错误！禁止不同规格产品混合作业\n当前规格: {DataModel.Processmodel.PartNOID}\n联动SN规格: {partnoid}";
+            }
+
+            // 联动扫码同样在写 PLC 产品码与建账前做只读预检；拦截时 M3047 保持未完成（入口已先清零）。
+            // 点检 SN 若经 D725 传入，由 TryPassRetestLimitAtScan 内部豁免，不受测试次数上限影响。
+            string retestScanError;
+            if (!TryPassRetestLimitAtScan(sn, "联动扫码", out retestScanError))
+            {
+                return retestScanError;
             }
 
             string productCode = $"{sn};{wocode}";
@@ -1520,7 +1618,13 @@ namespace BusbarCompressionSystem.ViewModel
 
             try
             {
-                PLC_WriteCoil(DataModel.Settingmodel.LinkedScanDoneAddress, false, "联动扫码完成信号");
+                // 先确认完成位已清零，避免 PLC 沿用上一轮 M3047=1 误判本次联动扫码已完成。
+                if (!PLC_WriteCoil(DataModel.Settingmodel.LinkedScanDoneAddress, false, "联动扫码完成信号"))
+                {
+                    writeLog($"[联动扫码] M{DataModel.Settingmodel.LinkedScanDoneAddress} 清零失败，已中止本次联动扫码，不继续业务以免PLC沿用旧完成位。", true);
+                    writePlcError($"[PLC写入异常]联动扫码-清零完成信号失败 | M{DataModel.Settingmodel.LinkedScanDoneAddress}=0, D{DataModel.Settingmodel.LinkedScanSnAddress}");
+                    return;
+                }
 
                 string linkedSn = (PLC_Readstring(DataModel.Settingmodel.LinkedScanSnAddress) ?? string.Empty)
                     .Replace("\0", string.Empty)

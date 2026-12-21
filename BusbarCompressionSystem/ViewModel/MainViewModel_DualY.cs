@@ -1,5 +1,6 @@
 using BusbarCompressionSystem.Model;
 using BusbarCompressionSystem.Model.Record;
+using BusbarCompressionSystem.Utils;
 using SQLITEDATABASE;
 using System;
 using System.Collections.Generic;
@@ -1159,6 +1160,8 @@ namespace BusbarCompressionSystem.ViewModel
                     mesOk = SaveDualYElectricalProcessDataToMes(
                         snapshot.Sn, snapshot.WoCode, snapshot.PartNoId, snapshot.ResultText,
                         snapshot.RequireAcw, snapshot.RequireDcw, snapshot.TestRecordIds);
+                    UploadAuditLogger.Log("双Y归档", snapshot.Sn, snapshot.WoCode, "MES过程上传", mesOk,
+                        mesOk ? "双Y过程行已上传" : "双Y过程行上传失败，详见操作日志", snapshot.ResultText);
 
                     if (skipReport)
                     {
@@ -1168,7 +1171,7 @@ namespace BusbarCompressionSystem.ViewModel
                     }
                     else
                     {
-                        reportOk = report(snapshot.WoCode, snapshot.Sn, snapshot.ResultText);
+                        reportOk = report(snapshot.WoCode, snapshot.Sn, snapshot.ResultText, "双Y归档");
                     }
                 }
 
