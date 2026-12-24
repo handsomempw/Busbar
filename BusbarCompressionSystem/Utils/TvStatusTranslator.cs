@@ -155,6 +155,35 @@ namespace BusbarCompressionSystem.Utils
         /// </summary>
         public const string ParameterReadbackFailureStatus = "参数回读失败";
 
+        /// <summary>A 类（绕开耐压、本轮无电测）的 TVInfo 归档标记前缀，不是仪器状态。</summary>
+        public const string NotTestedMarkerPrefix = "[NOTESTED]";
+
+        /// <summary>B 类（耐压入口复测拦截、本轮无电测）的 TVInfo 归档标记前缀，不是仪器状态。</summary>
+        public const string RetestLimitNotTestedMarkerPrefix = "[RETEST_LIMIT]";
+
+        /// <summary>「仪器真测过但结果落库异常」的 TVInfo 归档标记前缀，属于高风险证据（NG2）。</summary>
+        public const string TvResultLostMarkerPrefix = "[TV_RESULT_LOST]";
+
+        /// <summary>判断 TVInfo 是否为「电测结果落库异常」高风险证据标记。</summary>
+        public static bool IsTvResultLostEvidence(string status)
+        {
+            string text = status?.Trim() ?? string.Empty;
+            return text.StartsWith(TvResultLostMarkerPrefix, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// 判断 TVInfo 是否为「本轮无电测证据」归档标记。
+        /// 这类标记仅用于 MES/本地归档分类，不携带仪器结束态，不能被兜底判成 COMM_FAIL 通信异常。
+        /// </summary>
+        /// <param name="status">SQLite 或内存中的 TVInfo 文本。</param>
+        /// <returns>命中未电测标记时返回 true。</returns>
+        public static bool IsNotTestedEvidence(string status)
+        {
+            string text = status?.Trim() ?? string.Empty;
+            return text.StartsWith(NotTestedMarkerPrefix, StringComparison.OrdinalIgnoreCase)
+                || text.StartsWith(RetestLimitNotTestedMarkerPrefix, StringComparison.OrdinalIgnoreCase);
+        }
+
         /// <summary>
         /// 判断状态是否代表耐压真实通讯异常（产品已测但结果不可信 → 高风险）。
         /// ACW/DCW 模式前缀允许存在；普通仪器结束态不命中该规则。
@@ -165,6 +194,7 @@ namespace BusbarCompressionSystem.Utils
         /// <returns>状态表示"已测但结果不可信"时返回 true。</returns>
         public static bool IsCommunicationFailure(string status)
         {
+            if (IsNotTestedEvidence(status) || IsTvResultLostEvidence(status)) return false;
             string text = RemoveTestModePrefix(status)?.Trim() ?? string.Empty;
             return text.StartsWith(CommunicationFailureStatus, StringComparison.OrdinalIgnoreCase);
         }
@@ -319,6 +349,14 @@ namespace BusbarCompressionSystem.Utils
             risk = RiskLevel.None;
             configured = false;
 
+            if (IsNotTestedEvidence(tvInfo)) return false;
+            if (IsTvResultLostEvidence(tvInfo))
+            {
+                risk = RiskLevel.High;
+                configured = true;
+                return true;
+            }
+
             string text = RemoveTestModePrefix(tvInfo)?.Trim() ?? string.Empty;
             if (text.Length == 0) return false;
 
@@ -355,6 +393,8 @@ namespace BusbarCompressionSystem.Utils
         /// <returns>不良项目代码；合格返回 null。</returns>
         public static string ResolveFailureCode(string tvInfo)
         {
+            if (IsNotTestedEvidence(tvInfo)) return null;
+            if (IsTvResultLostEvidence(tvInfo)) return NgFailureCodes.TvResultLost;
             string text = RemoveTestModePrefix(tvInfo)?.Trim() ?? string.Empty;
             if (text.Length == 0) return null;
 

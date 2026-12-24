@@ -224,6 +224,15 @@ namespace BusbarCompressionSystem.ViewModel
                 wocode);
         }
 
+        /// <summary>A 类（绕开耐压、本轮无电测）的 TVInfo 本地与 MES 同一归档标记。</summary>
+        private const string NotTestedTvInfoMarker = "[NOTESTED]未进行电测";
+
+        /// <summary>B 类（耐压入口复测拦截、本轮无电测）的 TVInfo 本地与 MES 同一归档标记。</summary>
+        private const string RetestLimitNotTestedTvInfoMarker = "[RETEST_LIMIT]复测拦截未进行电测";
+
+        /// <summary>仪器真测过但结果落库异常（NG2 高风险）的 TVInfo 本地与 MES 同一归档标记。</summary>
+        private const string TvResultLostTvInfoMarker = "[TV_RESULT_LOST]电测结果落库异常";
+
         /// <summary>
         /// 标准产线 CHECK 阶段的 MES 过程数据上传入口。
         /// 上传前按当前 SN 的最新非 IR 记录ID确认本轮已形成 ACW/DCW 结果，参数下发失败留下的新占位行会阻止历史电测行进入MES；
@@ -240,35 +249,62 @@ namespace BusbarCompressionSystem.ViewModel
         /// <param name="resultstr">当前 CHECK 综合判定结果，作为 MES 过程数据的最终业务结果文本。</param>
         /// <param name="uploadAllModes">true 表示按本轮测试模式上传全部期望电测过程；false 表示上传一条 AOI 过程记录。</param>
         /// <param name="failReason">失败原因；成功时为空，供上传专用日志使用。</param>
+        /// <param name="notTestedTvInfoMarker">仅标准线 CHECK1 本轮无电测时传入的归档标记；其它场景传 null，不启用未测分支。</param>
+        /// <param name="lostModes">本轮确认结果丢失的期望模式集合；用于从正常上传期望集合中剔除。</param>
+        /// <param name="lostRowIds">本轮补写的 [TV_RESULT_LOST] 独立行 ID 集合；与正常行并存上传。</param>
         /// <returns>全部目标过程行写入 MES 成功时返回 true；任一目标行失败时返回 false，并写入现场日志。</returns>
         private bool SaveStandardElectricalProcessDataToMes(string stageTag, string stationCode, string machineId,
-            string partnoid, string wocode, string sn, string resultstr, bool uploadAllModes, out string failReason)
+            string partnoid, string wocode, string sn, string resultstr, bool uploadAllModes, out string failReason,
+            string notTestedTvInfoMarker = null, List<string> lostModes = null, List<long> lostRowIds = null)
         {
             failReason = string.Empty;
+            bool hasLostRows = lostRowIds != null && lostRowIds.Count > 0;
             List<sqlite.ElectricalTestProcessRow> rows = sqlite.GetStandardElectricalTestProcessRows(wocode, partnoid, sn);
-            if (rows.Count == 0)
+
+            // 并列新增「传本轮扫码行」分支：只覆盖标准线 CHECK1、本轮确实未形成 ACW/DCW/IR 电测行的 A/B 类。
+            // 原两道门禁（rows.Count==0 与轮次边界）完整保留，参数下发失败仍走正常 [ACW] 失败行上传，
+            // 历史 ACW 行绝不会被错当本轮上传。已补写 [TV_RESULT_LOST] 独立行的双测场景走下方正常行+丢失行并存上传。
+            if (stageTag == "CHECK1" && uploadAllModes && !string.IsNullOrEmpty(notTestedTvInfoMarker) && !hasLostRows)
             {
-                failReason = "本地未找到本轮ACW/DCW/IR电测过程行，未上传历史数据";
-                writeLog($"[{stageTag}] MES过程数据上传失败，SN={sn}, WO={wocode}, 原因={failReason}", true);
-                return false;
+                long attemptId = sqlite.GetLatestStandardAttemptRecordId(wocode, partnoid, sn);
+                long withstandId = rows
+                    .Where(row => !string.Equals(row.TestMode, "IR", StringComparison.OrdinalIgnoreCase))
+                    .Select(row => row.Id)
+                    .DefaultIfEmpty(-1)
+                    .Max();
+                if (attemptId > 0 && withstandId < attemptId)
+                {
+                    return SaveNotTestedAttemptToMes(stageTag, stationCode, machineId, partnoid, wocode, sn,
+                        resultstr, notTestedTvInfoMarker, attemptId, out failReason);
+                }
             }
 
-            long latestAttemptRecordId = sqlite.GetLatestStandardAttemptRecordId(wocode, partnoid, sn);
-            long latestWithstandRecordId = rows
-                .Where(row => !string.Equals(row.TestMode, "IR", StringComparison.OrdinalIgnoreCase))
-                .Select(row => row.Id)
-                .DefaultIfEmpty(-1)
-                .Max();
-            if (latestAttemptRecordId <= 0 || latestWithstandRecordId < latestAttemptRecordId)
+            if (!hasLostRows)
             {
-                failReason = $"本轮未形成有效ACW/DCW记录，轮次记录ID={latestAttemptRecordId}, 最新耐压记录ID={latestWithstandRecordId}；未上传历史数据";
-                writeLog($"[{stageTag}] MES过程数据上传跳过，SN={sn}, WO={wocode}, 原因={failReason}", true);
-                return false;
+                if (rows.Count == 0)
+                {
+                    failReason = "本地未找到本轮ACW/DCW/IR电测过程行，未上传历史数据";
+                    writeLog($"[{stageTag}] MES过程数据上传失败，SN={sn}, WO={wocode}, 原因={failReason}", true);
+                    return false;
+                }
+
+                long latestAttemptRecordId = sqlite.GetLatestStandardAttemptRecordId(wocode, partnoid, sn);
+                long latestWithstandRecordId = rows
+                    .Where(row => !string.Equals(row.TestMode, "IR", StringComparison.OrdinalIgnoreCase))
+                    .Select(row => row.Id)
+                    .DefaultIfEmpty(-1)
+                    .Max();
+                if (latestAttemptRecordId <= 0 || latestWithstandRecordId < latestAttemptRecordId)
+                {
+                    failReason = $"本轮未形成有效ACW/DCW记录，轮次记录ID={latestAttemptRecordId}, 最新耐压记录ID={latestWithstandRecordId}；未上传历史数据";
+                    writeLog($"[{stageTag}] MES过程数据上传跳过，SN={sn}, WO={wocode}, 原因={failReason}", true);
+                    return false;
+                }
             }
 
-            sqlite.ElectricalTestProcessRow failedFirstTestRow;
-            bool firstTestCommunicationFailure;
-            bool secondTestSkippedAfterFirstFailure = TryGetStandardDualTestFirstFailure(
+            sqlite.ElectricalTestProcessRow failedFirstTestRow = null;
+            bool firstTestCommunicationFailure = false;
+            bool secondTestSkippedAfterFirstFailure = !hasLostRows && TryGetStandardDualTestFirstFailure(
                 wocode,
                 partnoid,
                 sn,
@@ -281,6 +317,12 @@ namespace BusbarCompressionSystem.ViewModel
             List<string> expectedModes = secondTestSkippedAfterFirstFailure
                 ? new List<string> { failedFirstTestRow.TestMode }
                 : GetStandardExpectedElectricalModes(includeIr);
+            if (lostModes != null && lostModes.Count > 0)
+            {
+                expectedModes = expectedModes
+                    .Where(mode => !lostModes.Any(lost => string.Equals(lost, mode, StringComparison.OrdinalIgnoreCase)))
+                    .ToList();
+            }
             if (secondTestSkippedAfterFirstFailure)
             {
                 writeLog(
@@ -317,7 +359,7 @@ namespace BusbarCompressionSystem.ViewModel
                 return allOk && aoiSaveOk;
             }
 
-            if (expectedRows.Count == 0)
+            if (expectedRows.Count == 0 && !hasLostRows)
             {
                 failReason = $"本轮测试模式未找到可上传电测行，期望模式={string.Join(",", expectedModes.ToArray())}";
                 writeLog($"[{stageTag}] MES过程数据上传失败，SN={sn}, WO={wocode}, 原因={failReason}", true);
@@ -326,18 +368,171 @@ namespace BusbarCompressionSystem.ViewModel
 
             foreach (var row in expectedRows)
             {
+                // 正常路径幂等：按本轮行 MES_UPLOADED 标志去重，重复 CHECK1 不重复插行；MES 失败未置位仍可补传。
+                if (sqlite.IsMesUploaded(wocode, partnoid, sn, row.Id))
+                {
+                    writeLog($"[{stageTag}] 本轮电测行已上传MES，跳过重复插入，SN={sn}, WO={wocode}, rowId={row.Id}, 模式={row.TestMode}");
+                    continue;
+                }
                 var persistedTvInfo = GetLocalizedTvStatus(row.TVInfo);
                 bool saveOk = MES_ORACLE_DATABASE.MES_ORACLE_DATABASE.SaveBusBarData(
                     stationCode, machineId, partnoid, wocode, sn,
                     row.TakePhoto1, row.Res, row.TVMaxVoltage, row.DCStableMaxVoltage, row.TVMaxCurrent, row.TVMeterID, persistedTvInfo, row.TVResult,
                     row.PressureMax, row.PressureAverage, row.PressureMin, row.PressureResult, row.TakePhoto2, resultstr);
+                if (saveOk) sqlite.MarkMesUploaded(wocode, partnoid, sn, row.Id);
 
                 writeLog($"[{stageTag}] MES过程数据上传{(saveOk ? "成功" : "失败")}，SN={sn}, WO={wocode}, 模式={row.TestMode}, TVInfo={persistedTvInfo}, 结果={resultstr}", !saveOk);
                 if (!saveOk) failReason = $"模式={row.TestMode} 的 MES 过程行写入失败";
                 allOk = allOk && saveOk;
             }
 
+            // 双测丢失项补写行：与另一项正常行并存上传，电测字段 NULL、阻值/压力按本轮实测（有则传、无则 NULL）。
+            if (hasLostRows)
+            {
+                foreach (long lostRowId in lostRowIds)
+                {
+                    if (sqlite.IsMesUploaded(wocode, partnoid, sn, lostRowId))
+                    {
+                        writeLog($"[{stageTag}] 本轮落库异常补写行已上传MES，跳过重复插入，SN={sn}, WO={wocode}, rowId={lostRowId}");
+                        continue;
+                    }
+                    var lostSnapshot = sqlite.GetStandardAttemptSnapshotRow(wocode, partnoid, sn, lostRowId);
+                    if (lostSnapshot == null)
+                    {
+                        failReason = $"落库异常补写行读取失败，rowId={lostRowId}";
+                        writeLog($"[{stageTag}] MES过程数据上传失败（落库异常补写行），SN={sn}, WO={wocode}, 原因={failReason}", true);
+                        allOk = false;
+                        continue;
+                    }
+                    string lostStation = string.IsNullOrWhiteSpace(lostSnapshot.StationCode) ? stationCode : lostSnapshot.StationCode;
+                    string lostMachine = string.IsNullOrWhiteSpace(lostSnapshot.EquipmentId) ? machineId : lostSnapshot.EquipmentId;
+                    string lostPart = string.IsNullOrWhiteSpace(lostSnapshot.PartNoId) ? partnoid : lostSnapshot.PartNoId;
+                    string lostWo = string.IsNullOrWhiteSpace(lostSnapshot.WoCode) ? wocode : lostSnapshot.WoCode;
+                    string lostSn = string.IsNullOrWhiteSpace(lostSnapshot.Sn) ? sn : lostSnapshot.Sn;
+                    bool lostSaveOk = MES_ORACLE_DATABASE.MES_ORACLE_DATABASE.SaveNullableBusBarData(
+                        lostStation, lostMachine, lostPart, lostWo, lostSn,
+                        lostSnapshot.TakePhoto1, lostSnapshot.Res,
+                        null, null, null, null, TvResultLostTvInfoMarker, null,
+                        lostSnapshot.PressureMax, lostSnapshot.PressureAverage, lostSnapshot.PressureMin, lostSnapshot.PressureResult,
+                        null, resultstr);
+                    if (lostSaveOk)
+                    {
+                        sqlite.MarkMesUploaded(wocode, partnoid, sn, lostRowId);
+                        sqlite.UpdateProcessTvInfoMarker(wocode, partnoid, sn, lostRowId, TvResultLostTvInfoMarker);
+                    }
+                    writeLog($"[{stageTag}] MES过程数据上传{(lostSaveOk ? "成功" : "失败")}（电测结果落库异常补写行），SN={sn}, WO={wocode}, rowId={lostRowId}, TVInfo={TvResultLostTvInfoMarker}, 结果={resultstr}", !lostSaveOk);
+                    if (!lostSaveOk) failReason = $"落库异常补写行 rowId={lostRowId} 的 MES 过程行写入失败";
+                    allOk = allOk && lostSaveOk;
+                }
+            }
+
             return allOk;
+        }
+
+        /// <summary>判断 TVInfo 是否为「未测 / 复测拦截 / 电测结果落库异常」三类归档标记之一，供幂等判断使用。</summary>
+        private static bool IsNoElectricalEvidenceMarker(string tvInfo)
+        {
+            if (string.IsNullOrWhiteSpace(tvInfo)) return false;
+            return tvInfo.StartsWith(TvStatusTranslator.NotTestedMarkerPrefix, StringComparison.OrdinalIgnoreCase)
+                || tvInfo.StartsWith(TvStatusTranslator.RetestLimitNotTestedMarkerPrefix, StringComparison.OrdinalIgnoreCase)
+                || tvInfo.StartsWith(TvStatusTranslator.TvResultLostMarkerPrefix, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// 按本轮期望模式集合与实际本轮电测行集合逐项比对，找出「真测过但结果丢失」的模式：
+        /// 缺期望模式且该模式存在本轮「已测待落库」状态即判丢失。首项 NG/通信异常按工艺跳过第二项时收窄期望集合，不误判。
+        /// </summary>
+        private List<string> FindLostElectricalModes(string wocode, string partnoid, string sn,
+            List<sqlite.ElectricalTestProcessRow> checkElectricalRows,
+            List<string> expectedElectricalModes,
+            long latestRowId,
+            out List<sqlite.TvResultPendingCommitRow> pendingRows)
+        {
+            var lost = new List<string>();
+            pendingRows = sqlite.GetTvResultPendingCommitRows(wocode, partnoid, sn, latestRowId);
+            if (pendingRows == null || pendingRows.Count == 0) return lost;
+
+            sqlite.ElectricalTestProcessRow failedFirst;
+            bool firstCommFailure;
+            bool secondSkipped = TryGetStandardDualTestFirstFailure(wocode, partnoid, sn,
+                out failedFirst, out firstCommFailure);
+            var expected = secondSkipped && failedFirst != null
+                ? new List<string> { failedFirst.TestMode }
+                : (expectedElectricalModes ?? new List<string>());
+
+            long roundStartRowId = pendingRows.Where(p => p.AttemptRowId > 0)
+                .Select(p => p.AttemptRowId).DefaultIfEmpty(latestRowId).Min();
+            var actualModes = new HashSet<string>(
+                (checkElectricalRows ?? new List<sqlite.ElectricalTestProcessRow>())
+                    .Where(r => r.Id >= roundStartRowId)
+                    .Select(r => r.TestMode), StringComparer.OrdinalIgnoreCase);
+            var pendingModes = new HashSet<string>(
+                pendingRows.Select(p => p.TestMode ?? string.Empty), StringComparer.OrdinalIgnoreCase);
+
+            foreach (string mode in expected)
+            {
+                if (string.IsNullOrWhiteSpace(mode)) continue;
+                if (!actualModes.Contains(mode) && pendingModes.Contains(mode)) lost.Add(mode);
+            }
+            return lost;
+        }
+
+        /// <summary>
+        /// 上传「本轮未形成电测行」的扫码行（A 类绕开耐压 / B 类入口拦截 / TV_RESULT_LOST 电测结果落库异常）。
+        /// 按 rowId 精确读取带 NULL 语义的本地快照；电测字段恒写 NULL，A 类与 TV_RESULT_LOST 阻值/压力照传本轮实测值
+        /// （有则传、无则 NULL），B 类阻值/压力与本地一致均为 NULL。MES 写入成功后才按 rowId 回写本地 TVInfo 同一标记；
+        /// 本地标记兼作本轮已上传幂等标志，同一轮重复 CHECK1 不再重复插入 MES。
+        /// </summary>
+        private bool SaveNotTestedAttemptToMes(string stageTag, string stationCode, string machineId,
+            string partnoid, string wocode, string sn, string resultstr, string marker, long attemptId, out string failReason)
+        {
+            failReason = string.Empty;
+            sqlite.NullableAttemptSnapshotRow snapshot = sqlite.GetStandardAttemptSnapshotRow(wocode, partnoid, sn, attemptId);
+            if (snapshot == null || snapshot.Id <= 0)
+            {
+                failReason = $"本轮未测行上传失败，无法按rowId={attemptId}读取本轮扫码行";
+                writeLog($"[{stageTag}] MES过程数据上传失败（本轮未测），SN={sn}, WO={wocode}, 原因={failReason}", true);
+                return false;
+            }
+
+            // 幂等判断：本地已是任一「未测/复测拦截/落库异常」标记即视为本轮已上传，避免异标记重复插行。
+            if (IsNoElectricalEvidenceMarker(snapshot.TVInfo))
+            {
+                writeLog($"[{stageTag}] 本轮未测/落库异常行已上传，跳过重复插入MES，SN={sn}, WO={wocode}, rowId={snapshot.Id}, 本地TVInfo={snapshot.TVInfo}, 期望标记={marker}");
+                return true;
+            }
+
+            bool isB = string.Equals(marker, RetestLimitNotTestedTvInfoMarker, StringComparison.Ordinal);
+            string rowStation = string.IsNullOrWhiteSpace(snapshot.StationCode) ? stationCode : snapshot.StationCode;
+            string rowMachine = string.IsNullOrWhiteSpace(snapshot.EquipmentId) ? machineId : snapshot.EquipmentId;
+            string rowPart = string.IsNullOrWhiteSpace(snapshot.PartNoId) ? partnoid : snapshot.PartNoId;
+            string rowWo = string.IsNullOrWhiteSpace(snapshot.WoCode) ? wocode : snapshot.WoCode;
+            string rowSn = string.IsNullOrWhiteSpace(snapshot.Sn) ? sn : snapshot.Sn;
+
+            bool saveOk = MES_ORACLE_DATABASE.MES_ORACLE_DATABASE.SaveNullableBusBarData(
+                rowStation, rowMachine, rowPart, rowWo, rowSn,
+                snapshot.TakePhoto1,
+                isB ? null : snapshot.Res,
+                null, null, null, null, marker, null,
+                isB ? null : snapshot.PressureMax,
+                isB ? null : snapshot.PressureAverage,
+                isB ? null : snapshot.PressureMin,
+                isB ? null : snapshot.PressureResult,
+                null, resultstr);
+
+            if (saveOk)
+            {
+                // MES 成功后才回写本地标记；按 rowId 限定且仅当 TVInfo 为空或已是同一标记，绝不覆盖电测行。
+                if (!sqlite.UpdateProcessTvInfoMarker(wocode, partnoid, sn, snapshot.Id, marker))
+                    writeLog($"[{stageTag}] ⚠ MES已成功但本地标记回写失败，下轮可能重复上传，SN={sn}, WO={wocode}, rowId={snapshot.Id}, TVInfo={marker}", true);
+            }
+            else
+            {
+                failReason = $"本轮未测行MES写入失败，rowId={snapshot.Id}, TVInfo={marker}，本地未写标记保留重试机会";
+            }
+            writeLog($"[{stageTag}] MES过程数据上传{(saveOk ? "成功" : "失败")}（本轮未测），SN={sn}, WO={wocode}, "
+                + $"rowId={snapshot.Id}, TVInfo={marker}, 结果={resultstr}", !saveOk);
+            return saveOk;
         }
 
         /// <summary>
@@ -1109,9 +1304,37 @@ namespace BusbarCompressionSystem.ViewModel
                     else
                     {
                         // 正常产品流程
+                        string check1Wo = DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE;
+                        string check1Part = DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID;
+                        string check1Sn = DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN;
+                        bool interceptedAtWithstandEntry = false;
+                        bool currentRowAlreadyNg2AtCheck1Entry = false;
+                        long check1AttemptId = -1;
+                        sqlite.NgJudgementRow check1EntryRow;
+                        if (!IsAoiOnlyMode && !IsDualYElectricalTestModeActive()
+                            && sqlite.TryLoadNgJudgementRow(check1Wo, check1Part, check1Sn, out check1EntryRow))
+                        {
+                            check1AttemptId = check1EntryRow.Id;
+                            currentRowAlreadyNg2AtCheck1Entry = check1EntryRow.RiskLevel == "NG2";
+                            // B 类：耐压入口复测拦截已先写 RETEST_LIMIT/NG2 占位判定，本轮没有实测压力/阻值。
+                            interceptedAtWithstandEntry = currentRowAlreadyNg2AtCheck1Entry
+                                && string.Equals(check1EntryRow.FailureCode, NgFailureCodes.RetestLimit, StringComparison.OrdinalIgnoreCase);
+                            if (interceptedAtWithstandEntry && check1AttemptId > 0)
+                            {
+                                bool cleared = sqlite.ClearInterceptedAttemptMeasuredValues(check1Wo, check1Part, check1Sn, check1AttemptId);
+                                if (!cleared)
+                                {
+                                    string clearWarning = $"B类入口拦截轮本地阻值/压力清空失败，SN={check1Sn}, WO={check1Wo}, 本轮行ID={check1AttemptId}；MES仍按空值上传，请核对本地残留";
+                                    writeLog($"[CHECK1] ⚠ {clearWarning}", true);
+                                    UploadAuditLogger.Log("CHECK1", check1Sn, check1Wo, "本地清值", false, clearWarning);
+                                }
+                            }
+                        }
+
                         #region 读取压力数据
-                        // AOI-only模式下跳过全部电测（TV/RES/压力），压力数据不读取/不落库，避免产生默认值干扰追溯
-                        if (!IsAoiOnlyMode)
+                        // AOI-only模式、B 类入口拦截轮跳过全部电测（TV/RES/压力），压力数据不读取/不落库：
+                        // 拦截轮 PLC 压力寄存器是上一件残留值，从源头停写并在上面清成 NULL，保证本地与 MES 都为空。
+                        if (!IsAoiOnlyMode && !interceptedAtWithstandEntry)
                         {
                             // 从PLC读取电测过程中的压力监控数据
                             // AddressPressure: 平均压力, +2: 最大压力, +4: 最小压力
@@ -1231,6 +1454,92 @@ namespace BusbarCompressionSystem.ViewModel
                                 DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN);
                         }
 
+                        // CHECK1「已测待落库」兜底（修复二 + 第二轮双测逐项核对）：
+                        // 按期望模式集合逐项比对本轮实际电测行；缺任一期望模式且该模式存在本轮「已测待落库」状态时，
+                        // 判 NG2|TV_RESULT_LOST|电测结果落库异常，并为每个丢失模式补一行 [TV_RESULT_LOST] 独立记录，
+                        // 与另一项正常行并存上传（一轮两行）。首项 NG 工艺跳过第二项时收窄期望集合，不误判。
+                        // B 类入口拦截、A 类绕站未测、前检 NG1、点检、双 Y、AOI-only、CHECK2 不受影响。
+                        bool tvResultLostHandled = false;
+                        string tvResultLostDetail = string.Empty;
+                        var lostModes = new List<string>();
+                        var lostRowIds = new List<long>();
+                        if (!isAoiOnlyMode && !IsDualYElectricalTestModeActive()
+                            && !interceptedAtWithstandEntry
+                            && judgement != null
+                            && !string.Equals(judgement.FailureCode, NgFailureCodes.RetestLimit, StringComparison.OrdinalIgnoreCase)
+                            && !string.Equals(judgement.FailureCode, NgFailureCodes.PrePhotoNg, StringComparison.OrdinalIgnoreCase)
+                            && !string.Equals(judgement.FailureCode, NgFailureCodes.CheckFailed, StringComparison.OrdinalIgnoreCase))
+                        {
+                            long lostLatestId = check1AttemptId > 0 ? check1AttemptId
+                                : sqlite.GetLatestStandardAttemptRecordId(check1Wo, check1Part, check1Sn);
+                            List<sqlite.TvResultPendingCommitRow> pendingRows;
+                            lostModes = FindLostElectricalModes(check1Wo, check1Part, check1Sn,
+                                checkElectricalRows, expectedElectricalModes, lostLatestId, out pendingRows);
+                            if (lostModes.Count > 0)
+                            {
+                                string originalOutcome = resultstr;
+                                string originalCode = judgement.FailureCode ?? "无";
+                                judgement = NgFailureClassifier.Classify(new NgJudgementInput { PersistedFailureCode = NgFailureCodes.TvResultLost });
+                                tvOverride = StandardTvOutcomeOverride.None;
+                                ApplyJudgementToOutcome(judgement, ref MSG, ref resultstr, "CHECK1", isInspection: false);
+                                tvResultLostHandled = true;
+                                long roundStartRowId = pendingRows.Where(p => p.AttemptRowId > 0)
+                                    .Select(p => p.AttemptRowId).DefaultIfEmpty(lostLatestId).Min();
+                                tvResultLostDetail = $"丢失模式={string.Join(",", lostModes.ToArray())}, 本轮行ID={roundStartRowId}, 登记时间={string.Join("/", pendingRows.Select(p => p.RegisteredAt ?? "未知").ToArray())}";
+                                writeLog($"[CHECK1] 电测结果落库异常改判NG2，SN={check1Sn}, WO={check1Wo}, "
+                                    + $"原判定={originalOutcome}({originalCode}), 改判={resultstr}, {tvResultLostDetail}", true);
+                                // 补写独立行与标记在 persistOk 之后执行，避免判定落库失败时留下不一致标记。
+                            }
+                        }
+
+                        // CHECK1 绕站兜底拦截（只拦不计数）：
+                        // 历史 NG2 锁定复用 CheckAndCountEntry 同一条 RiskLookupSql（LOCAL.HasRiskLevelNg2）；
+                        // 次数已满复用同一张 RetestEntryCounter 的只读查询（LOCAL.TryGetRetestEntryCount），
+                        // 均不调用 RecordRetestEntry、不增加复测次数。点检、双Y、AOI-only、CHECK2 不进入此分支。
+                        // 仅当本轮没有形成电测行（绕开耐压或入口拦截占位）时生效；B 类已为 RETEST_LIMIT 不重复改判。
+                        if (!isAoiOnlyMode && !IsDualYElectricalTestModeActive()
+                            && judgement != null
+                            && !tvResultLostHandled
+                            && !currentRowAlreadyNg2AtCheck1Entry
+                            && !string.Equals(judgement.FailureCode, NgFailureCodes.RetestLimit, StringComparison.OrdinalIgnoreCase))
+                        {
+                            long bypassAttemptId = check1AttemptId > 0 ? check1AttemptId
+                                : sqlite.GetLatestStandardAttemptRecordId(check1Wo, check1Part, check1Sn);
+                            long bypassWithstandId = checkElectricalRows
+                                .Where(row => !string.Equals(row.TestMode, "IR", StringComparison.OrdinalIgnoreCase))
+                                .Select(row => row.Id)
+                                .DefaultIfEmpty(-1)
+                                .Max();
+                            bool noElectricalTestThisRound = bypassAttemptId > 0 && bypassWithstandId < bypassAttemptId;
+                            if (noElectricalTestThisRound)
+                            {
+                                bool historicalNg2 = false;
+                                try
+                                {
+                                    historicalNg2 = sqlite.HasRiskLevelNg2(check1Wo, check1Part, check1Sn);
+                                }
+                                catch (Exception ex)
+                                {
+                                    writeLog($"[CHECK1] 历史NG2锁定查询异常，保持原判定，SN={check1Sn}, 异常={ex.Message}", true);
+                                }
+                                int electricalCount;
+                                bool countKnown = sqlite.TryGetRetestEntryCount(check1Wo, check1Part, check1Sn, ElectricalRetestScope, out electricalCount);
+                                int entryLimit = GetRetestEntryLimit();
+                                bool entryLimitReached = countKnown && entryLimit > 0 && electricalCount >= entryLimit;
+                                if (historicalNg2 || entryLimitReached)
+                                {
+                                    string originalOutcome = resultstr;
+                                    string originalCode = judgement.FailureCode ?? "无";
+                                    judgement = NgFailureClassifier.Classify(new NgJudgementInput { PersistedFailureCode = NgFailureCodes.RetestLimit });
+                                    tvOverride = StandardTvOutcomeOverride.None;
+                                    ApplyJudgementToOutcome(judgement, ref MSG, ref resultstr, "CHECK1", isInspection: false);
+                                    writeLog($"[CHECK1] 绕站兜底拦截改判，SN={check1Sn}, WO={check1Wo}, "
+                                        + $"原判定={originalOutcome}({originalCode}), 改判={resultstr}, "
+                                        + $"原因={(historicalNg2 ? "历史NG2锁定" : "电测次数已满")}，只拦不计数", true);
+                                }
+                            }
+                        }
+
                         // CHECK1=0 表示前置电测、阻值、压力和拍照留底均已满足 AOI 放行条件。
                         // 在发送机器人 OK 前累计一次 AOI 入口；后续 A1/A2/A3 指令属于同一轮 AOI，不再重复计数。
                         // 新体系判出不良的产品不消耗 AOI 次数（原逻辑靠 r==0 隐式保证，这里显式加一道）。
@@ -1254,21 +1563,71 @@ namespace BusbarCompressionSystem.ViewModel
                             DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
                             DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
                             "CHECK1");
-                        string check1Sn = DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN;
-                        string check1Wo = DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE;
                         string check1AoiPoints = judgement == null ? null : judgement.AoiNgPoints;
                         UploadAuditLogger.Log("CHECK1", check1Sn, check1Wo, "本地落库", persistOk,
                             persistOk ? "判定列已写入" : "判定列写入失败，详见数据库异常日志", resultstr, check1AoiPoints);
 
+                        // 判定落库成功后，为每个确认丢失的期望模式补一行 [TV_RESULT_LOST] 独立记录，保留另一项正常行不覆盖。
+                        if (tvResultLostHandled && persistOk)
+                        {
+                            long roundStartRowId = check1AttemptId > 0 ? check1AttemptId
+                                : sqlite.GetLatestStandardAttemptRecordId(check1Wo, check1Part, check1Sn);
+                            foreach (string lostMode in lostModes)
+                            {
+                                long lostRowId = sqlite.InsertLostElectricalResultRow(check1Wo, check1Part, check1Sn,
+                                    lostMode, TvResultLostTvInfoMarker,
+                                    DataModel.Settingmodel.SETTING_DATA.StationCode,
+                                    DataModel.Settingmodel.SETTING_DATA.MachineID,
+                                    roundStartRowId, lostModes.Count);
+                                if (lostRowId > 0) lostRowIds.Add(lostRowId);
+                                else writeLog($"[CHECK1] ⚠ 落库异常补写独立行失败，SN={check1Sn}, WO={check1Wo}, 模式={lostMode}", true);
+                            }
+                        }
+                        else if (tvResultLostHandled && !persistOk)
+                        {
+                            writeLog($"[CHECK1] ⚠ 判定落库失败，不补写落库异常行与标记，保留待落库状态供重试，SN={check1Sn}, WO={check1Wo}", true);
+                        }
+
+                        // 销账不提前：待落库状态在 MES 上传成功后才按 SN+WOCODE 清除全部模式，
+                        // 保留 MES 失败重试所需的 [TV_RESULT_LOST] 标记与状态依据。
                         #region 过程上传与报工
+                        bool mesOk = false;
                         try
                         {
                             if (NgStationRouting.ShouldUploadProcess(MSG, reachedAoiEntry && !isAoiOnlyMode))
                             {
                                 string mesFailReason;
-                                bool mesOk;
                                 try
                                 {
+                                    string notTestedMarker = null;
+                                    // 标记按已落库判定码选，杜绝内存临时变量在重复 CHECK1 / MES 重试时漂移成 [NOTESTED]；
+                                    // persistOk=false 时不写标记、不进未测上传分支，保留重试机会。
+                                    if (persistOk && !isAoiOnlyMode && !IsDualYElectricalTestModeActive())
+                                    {
+                                        sqlite.NgJudgementRow persistedRow;
+                                        string persistedCode = sqlite.TryLoadNgJudgementRow(check1Wo, check1Part, check1Sn, out persistedRow)
+                                            ? persistedRow.FailureCode : null;
+                                        if (string.Equals(persistedCode, NgFailureCodes.TvResultLost, StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            notTestedMarker = TvResultLostTvInfoMarker;
+                                        }
+                                        else
+                                        {
+                                            long notTestedAttemptId = check1AttemptId > 0 ? check1AttemptId
+                                                : sqlite.GetLatestStandardAttemptRecordId(check1Wo, check1Part, check1Sn);
+                                            long notTestedWithstandId = checkElectricalRows
+                                                .Where(row => !string.Equals(row.TestMode, "IR", StringComparison.OrdinalIgnoreCase))
+                                                .Select(row => row.Id)
+                                                .DefaultIfEmpty(-1)
+                                                .Max();
+                                            if (notTestedAttemptId > 0 && notTestedWithstandId < notTestedAttemptId)
+                                            {
+                                                notTestedMarker = interceptedAtWithstandEntry
+                                                    ? RetestLimitNotTestedTvInfoMarker
+                                                    : NotTestedTvInfoMarker;
+                                            }
+                                        }
+                                    }
                                     mesOk = SaveStandardElectricalProcessDataToMes(
                                         "CHECK1",
                                         DataModel.Settingmodel.SETTING_DATA.StationCode,
@@ -1278,7 +1637,10 @@ namespace BusbarCompressionSystem.ViewModel
                                         check1Sn,
                                         resultstr,
                                         uploadAllModes: true,
-                                        failReason: out mesFailReason);
+                                        failReason: out mesFailReason,
+                                        notTestedTvInfoMarker: notTestedMarker,
+                                        lostModes: lostModes,
+                                        lostRowIds: lostRowIds);
                                 }
                                 catch (Exception ex)
                                 {
@@ -1293,6 +1655,13 @@ namespace BusbarCompressionSystem.ViewModel
                         }
                         finally
                         {
+                            // 销账条件：判定落库成功 + MES 上传成功，按 SN+WOCODE 清全部模式待落库状态防残留；
+                            // MES 失败或落库失败时保留状态，供同轮重试继续判 NG2 并补传。
+                            if (tvResultLostHandled && persistOk && mesOk
+                                && !sqlite.ClearTvResultPendingCommit(check1Wo, check1Part, check1Sn))
+                            {
+                                writeLog($"[CHECK1] ⚠ 已测待落库状态清除失败，SN={check1Sn}, WO={check1Wo}, {tvResultLostDetail}", true);
+                            }
                             report(ss[1], ss[0], resultstr, "CHECK1", check1AoiPoints);
                         }
                         #endregion

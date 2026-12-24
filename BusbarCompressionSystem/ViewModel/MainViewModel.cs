@@ -2058,6 +2058,50 @@ namespace BusbarCompressionSystem.ViewModel
         }
 
         /// <summary>
+        /// 仪器真测返回电测结果后的落库守卫：落库前登记「已测待落库」持久状态，结果成功落到本轮行后清除；
+        /// 落库失败则保留该状态，供 CHECK1 兜底判 NG2（TV_RESULT_LOST），避免把「真测过但结果丢失」误判成未测 NG3。
+        /// 仅真测路径调用；参数下发/回读失败、仪器忙、放行进入口均不登记。
+        /// </summary>
+        private bool PersistTvResultWithPendingGuard(string stationLabel, string testType,
+            string wocode, string partnoid, string sn, Func<bool> persistResult, bool skipPendingRegistration = false)
+        {
+            long attemptRowId = -1;
+            bool registered = true;
+            if (!skipPendingRegistration)
+            {
+                attemptRowId = sqlite.GetLatestStandardAttemptRecordId(wocode, partnoid, sn);
+                registered = sqlite.RegisterTvResultPendingCommit(wocode, partnoid, sn, testType, attemptRowId, stationLabel);
+                if (!registered)
+                    writeLog($"[{stationLabel}] ⚠ 已测待落库状态登记失败，SN={sn}, WO={wocode}, attemptRowId={attemptRowId}", true);
+            }
+
+            bool saved = false;
+            try
+            {
+                saved = persistResult();
+            }
+            catch (Exception ex)
+            {
+                writeLog($"[{stationLabel}] ⚠ 电测结果落库异常: {ex.Message}，SN={sn}, WO={wocode}, attemptRowId={attemptRowId}", true);
+            }
+
+            if (saved && !skipPendingRegistration)
+            {
+                bool clearOk = sqlite.ClearTvResultPendingCommit(wocode, partnoid, sn, testType, attemptRowId);
+                if (!clearOk)
+                    writeLog($"[{stationLabel}] ⚠ 已测待落库状态清除失败，SN={sn}, WO={wocode}, attemptRowId={attemptRowId}", true);
+            }
+            else if (!saved)
+            {
+                writeLog($"[{stationLabel}] ⚠ 电测结果落库失败，"
+                    + (skipPendingRegistration
+                        ? $"启动前参数回读失败未真测、不登记「已测待落库」，SN={sn}, WO={wocode}"
+                        : $"已保留「已测待落库」状态供CHECK1兜底判NG2，SN={sn}, WO={wocode}, attemptRowId={attemptRowId}"), true);
+            }
+            return saved;
+        }
+
+        /// <summary>
         /// 将标准产线「参数下发失败 / 参数回读失败」记录为本轮耐压参数异常，供 CHECK1/CHECK2 判为
         /// <b>NG3 低风险（可复测）</b>，并写入 MES 过程数据供识别。
         /// <para>
@@ -2119,7 +2163,9 @@ namespace BusbarCompressionSystem.ViewModel
                     DataModel.Settingmodel.SETTING_DATA.StationCode,
                     DataModel.Settingmodel.SETTING_DATA.MachineID,
                     res, 0, false, 0, tvInfo, meterId)
-                : sqlite.UpdateTV(wocode, partnoid, sn, res, 0, false, 0, tvInfo, meterId);
+                : sqlite.UpdateTV(wocode, partnoid, sn, res, 0, false, 0, tvInfo, meterId,
+                    stationCode: DataModel.Settingmodel.SETTING_DATA.StationCode,
+                    equipmentId: DataModel.Settingmodel.SETTING_DATA.MachineID);
 
             if (saved)
             {
@@ -2469,33 +2515,36 @@ namespace BusbarCompressionSystem.ViewModel
             }
             else
             {
-                // 标准产线保持占位行加双模式行的历史存储口径。
-                bool isSecondTest = CheckIsSecondTest(wocode, partnoid, sn, isACW, testType);
-                if (isSecondTest)
+                // 标准产线保持占位行加双模式行的历史存储口径；仪器真测返回结果后，落库全程受「已测待落库」守卫保护。
+                updateTvResult = PersistTvResultWithPendingGuard($"耐压1-{testType}", testType, wocode, partnoid, sn, () =>
                 {
-                    updateTvResult = sqlite.InsertTV_SecondTest(wocode, partnoid, sn,
-                        DataModel.Settingmodel.SETTING_DATA.StationCode,
-                        DataModel.Settingmodel.SETTING_DATA.MachineID,
+                    bool isSecondTest = CheckIsSecondTest(wocode, partnoid, sn, isACW, testType);
+                    if (isSecondTest)
+                    {
+                        bool inserted = sqlite.InsertTV_SecondTest(wocode, partnoid, sn,
+                            DataModel.Settingmodel.SETTING_DATA.StationCode,
+                            DataModel.Settingmodel.SETTING_DATA.MachineID,
+                            res,
+                            DataModel.Processmodel.TVTestTestModel1.TVMaxVoltage,
+                            r.Success,
+                            DataModel.Processmodel.TVTestTestModel1.TVMaxCurrent,
+                            localizedTvInfo1,
+                            DataModel.Settingmodel.SETTING_DATA.TVMeterID1,
+                            r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus);
+                        writeLog($"[耐压1-{testType}] 双测模式第二次测试，插入新记录");
+                        return inserted;
+                    }
+                    return sqlite.UpdateTV(wocode, partnoid, sn,
                         res,
                         DataModel.Processmodel.TVTestTestModel1.TVMaxVoltage,
                         r.Success,
                         DataModel.Processmodel.TVTestTestModel1.TVMaxCurrent,
                         localizedTvInfo1,
                         DataModel.Settingmodel.SETTING_DATA.TVMeterID1,
-                        r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus);
-                    writeLog($"[耐压1-{testType}] 双测模式第二次测试，插入新记录");
-                }
-                else
-                {
-                    updateTvResult = sqlite.UpdateTV(wocode, partnoid, sn,
-                        res,
-                        DataModel.Processmodel.TVTestTestModel1.TVMaxVoltage,
-                        r.Success,
-                        DataModel.Processmodel.TVTestTestModel1.TVMaxCurrent,
-                        localizedTvInfo1,
-                        DataModel.Settingmodel.SETTING_DATA.TVMeterID1,
-                        r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus);
-                }
+                        r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus,
+                        stationCode: DataModel.Settingmodel.SETTING_DATA.StationCode,
+                        equipmentId: DataModel.Settingmodel.SETTING_DATA.MachineID);
+                }, skipPendingRegistration: r.PreStartReadbackFailed);
 
                 updatetv(sn, res,
                     DataModel.Processmodel.TVTestTestModel1.TVMaxVoltage,
@@ -2641,17 +2690,24 @@ namespace BusbarCompressionSystem.ViewModel
             var localizedTvInfo1 = TvArchive.BuildTvInfo(r, DataModel.Processmodel.CurrentTV1TestModeDisplay == "ACW", !IsDualYElectricalTestModeActive());
             DataModel.Processmodel.TVTestTestModel1.TVInfo = localizedTvInfo1;
 
-            bool updateTvResult = sqlite.UpdateTV(DataModel.Processmodel.TVTestTestModel1.Productinfo.WOCODE,
+            string tv1ProcessMode = DataModel.Processmodel.CurrentTV1TestModeDisplay;
+            bool updateTvResult = PersistTvResultWithPendingGuard($"耐压1-{tv1ProcessMode}", tv1ProcessMode,
+                DataModel.Processmodel.TVTestTestModel1.Productinfo.WOCODE,
                 DataModel.Processmodel.TVTestTestModel1.Productinfo.PartNOID,
                 DataModel.Processmodel.TVTestTestModel1.Productinfo.SN,
-                res,
-                DataModel.Processmodel.TVTestTestModel1.TVMaxVoltage,
-                r.Success,
-                DataModel.Processmodel.TVTestTestModel1.TVMaxCurrent,
-                localizedTvInfo1,
-                DataModel.Settingmodel.SETTING_DATA.TVMeterID1
-                , r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus
-                );
+                () => sqlite.UpdateTV(DataModel.Processmodel.TVTestTestModel1.Productinfo.WOCODE,
+                    DataModel.Processmodel.TVTestTestModel1.Productinfo.PartNOID,
+                    DataModel.Processmodel.TVTestTestModel1.Productinfo.SN,
+                    res,
+                    DataModel.Processmodel.TVTestTestModel1.TVMaxVoltage,
+                    r.Success,
+                    DataModel.Processmodel.TVTestTestModel1.TVMaxCurrent,
+                    localizedTvInfo1,
+                    DataModel.Settingmodel.SETTING_DATA.TVMeterID1
+                    , r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus,
+                    stationCode: DataModel.Settingmodel.SETTING_DATA.StationCode,
+                    equipmentId: DataModel.Settingmodel.SETTING_DATA.MachineID),
+                skipPendingRegistration: r.PreStartReadbackFailed);
             if (!updateTvResult)
             {
                 writeLog($"[耐压1] ⚠ UpdateTV更新失败! SN={DataModel.Processmodel.TVTestTestModel1.Productinfo.SN}, RES={res}", true);
@@ -2880,33 +2936,36 @@ namespace BusbarCompressionSystem.ViewModel
             }
             else
             {
-                // 标准产线保持占位行加双模式行的历史存储口径。
-                bool isSecondTest = CheckIsSecondTest(wocode, partnoid, sn, isACW, testType);
-                if (isSecondTest)
+                // 标准产线保持占位行加双模式行的历史存储口径；仪器真测返回结果后，落库全程受「已测待落库」守卫保护。
+                updateTvResult = PersistTvResultWithPendingGuard($"耐压2-{testType}", testType, wocode, partnoid, sn, () =>
                 {
-                    updateTvResult = sqlite.InsertTV_SecondTest(wocode, partnoid, sn,
-                        DataModel.Settingmodel.SETTING_DATA.StationCode,
-                        DataModel.Settingmodel.SETTING_DATA.MachineID,
+                    bool isSecondTest = CheckIsSecondTest(wocode, partnoid, sn, isACW, testType);
+                    if (isSecondTest)
+                    {
+                        bool inserted = sqlite.InsertTV_SecondTest(wocode, partnoid, sn,
+                            DataModel.Settingmodel.SETTING_DATA.StationCode,
+                            DataModel.Settingmodel.SETTING_DATA.MachineID,
+                            res,
+                            DataModel.Processmodel.TVTestTestModel2.TVMaxVoltage,
+                            r.Success,
+                            DataModel.Processmodel.TVTestTestModel2.TVMaxCurrent,
+                            localizedTvInfo2,
+                            DataModel.Settingmodel.SETTING_DATA.TVMeterID2,
+                            r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus);
+                        writeLog($"[耐压2-{testType}] 双测模式第二次测试，插入新记录");
+                        return inserted;
+                    }
+                    return sqlite.UpdateTV(wocode, partnoid, sn,
                         res,
                         DataModel.Processmodel.TVTestTestModel2.TVMaxVoltage,
                         r.Success,
                         DataModel.Processmodel.TVTestTestModel2.TVMaxCurrent,
                         localizedTvInfo2,
                         DataModel.Settingmodel.SETTING_DATA.TVMeterID2,
-                        r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus);
-                    writeLog($"[耐压2-{testType}] 双测模式第二次测试，插入新记录");
-                }
-                else
-                {
-                    updateTvResult = sqlite.UpdateTV(wocode, partnoid, sn,
-                        res,
-                        DataModel.Processmodel.TVTestTestModel2.TVMaxVoltage,
-                        r.Success,
-                        DataModel.Processmodel.TVTestTestModel2.TVMaxCurrent,
-                        localizedTvInfo2,
-                        DataModel.Settingmodel.SETTING_DATA.TVMeterID2,
-                        r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus);
-                }
+                        r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus,
+                        stationCode: DataModel.Settingmodel.SETTING_DATA.StationCode,
+                        equipmentId: DataModel.Settingmodel.SETTING_DATA.MachineID);
+                }, skipPendingRegistration: r.PreStartReadbackFailed);
 
                 updatetv(sn, res,
                     DataModel.Processmodel.TVTestTestModel2.TVMaxVoltage,
@@ -2989,17 +3048,24 @@ namespace BusbarCompressionSystem.ViewModel
             var localizedTvInfo2 = TvArchive.BuildTvInfo(r, DataModel.Processmodel.CurrentTV2TestModeDisplay == "ACW", !IsDualYElectricalTestModeActive());
             DataModel.Processmodel.TVTestTestModel2.TVInfo = localizedTvInfo2;
 
-            bool updateTvResult = sqlite.UpdateTV(DataModel.Processmodel.TVTestTestModel2.Productinfo.WOCODE,
-               DataModel.Processmodel.TVTestTestModel2.Productinfo.PartNOID,
-               DataModel.Processmodel.TVTestTestModel2.Productinfo.SN,
-               res,
-               DataModel.Processmodel.TVTestTestModel2.TVMaxVoltage,
-               r.Success,
-               DataModel.Processmodel.TVTestTestModel2.TVMaxCurrent,
-               localizedTvInfo2,
-               DataModel.Settingmodel.SETTING_DATA.TVMeterID2
-               , r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus
-               );
+            string tv2ProcessMode = DataModel.Processmodel.CurrentTV2TestModeDisplay;
+            bool updateTvResult = PersistTvResultWithPendingGuard($"耐压2-{tv2ProcessMode}", tv2ProcessMode,
+                DataModel.Processmodel.TVTestTestModel2.Productinfo.WOCODE,
+                DataModel.Processmodel.TVTestTestModel2.Productinfo.PartNOID,
+                DataModel.Processmodel.TVTestTestModel2.Productinfo.SN,
+                () => sqlite.UpdateTV(DataModel.Processmodel.TVTestTestModel2.Productinfo.WOCODE,
+                    DataModel.Processmodel.TVTestTestModel2.Productinfo.PartNOID,
+                    DataModel.Processmodel.TVTestTestModel2.Productinfo.SN,
+                    res,
+                    DataModel.Processmodel.TVTestTestModel2.TVMaxVoltage,
+                    r.Success,
+                    DataModel.Processmodel.TVTestTestModel2.TVMaxCurrent,
+                    localizedTvInfo2,
+                    DataModel.Settingmodel.SETTING_DATA.TVMeterID2
+                    , r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus,
+                    stationCode: DataModel.Settingmodel.SETTING_DATA.StationCode,
+                    equipmentId: DataModel.Settingmodel.SETTING_DATA.MachineID),
+                skipPendingRegistration: r.PreStartReadbackFailed);
             if (!updateTvResult)
             {
                 writeLog($"[耐压2] ⚠ UpdateTV更新失败! SN={DataModel.Processmodel.TVTestTestModel2.Productinfo.SN}, RES={res}", true);
@@ -3194,34 +3260,36 @@ namespace BusbarCompressionSystem.ViewModel
             string partnoid = DataModel.Processmodel.TVTestTestModel3.Productinfo.PartNOID;
             string sn = DataModel.Processmodel.TVTestTestModel3.Productinfo.SN;
 
-            bool isSecondTest = CheckIsSecondTest(wocode, partnoid, sn, isACW, testType);
-
-            bool updateTvResult;
-            if (isSecondTest)
+            // 仪器真测返回结果后，落库全程受「已测待落库」守卫保护；双测第二项仍插入独立行。
+            bool updateTvResult = PersistTvResultWithPendingGuard($"耐压3-{testType}", testType, wocode, partnoid, sn, () =>
             {
-                updateTvResult = sqlite.InsertTV_SecondTest(wocode, partnoid, sn,
-                    DataModel.Settingmodel.SETTING_DATA.StationCode,
-                    DataModel.Settingmodel.SETTING_DATA.MachineID,
+                bool isSecondTest = CheckIsSecondTest(wocode, partnoid, sn, isACW, testType);
+                if (isSecondTest)
+                {
+                    bool inserted = sqlite.InsertTV_SecondTest(wocode, partnoid, sn,
+                        DataModel.Settingmodel.SETTING_DATA.StationCode,
+                        DataModel.Settingmodel.SETTING_DATA.MachineID,
+                        res,
+                        DataModel.Processmodel.TVTestTestModel3.TVMaxVoltage,
+                        r.Success,
+                        DataModel.Processmodel.TVTestTestModel3.TVMaxCurrent,
+                        localizedTvInfo3,
+                        DataModel.Settingmodel.SETTING_DATA.TVMeterID3,
+                        r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus);
+                    writeLog($"[耐压3-{testType}] 双测模式第二次测试，插入新记录");
+                    return inserted;
+                }
+                return sqlite.UpdateTV(wocode, partnoid, sn,
                     res,
                     DataModel.Processmodel.TVTestTestModel3.TVMaxVoltage,
                     r.Success,
                     DataModel.Processmodel.TVTestTestModel3.TVMaxCurrent,
                     localizedTvInfo3,
                     DataModel.Settingmodel.SETTING_DATA.TVMeterID3,
-                    r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus);
-                writeLog($"[耐压3-{testType}] 双测模式第二次测试，插入新记录");
-            }
-            else
-            {
-                updateTvResult = sqlite.UpdateTV(wocode, partnoid, sn,
-                    res,
-                    DataModel.Processmodel.TVTestTestModel3.TVMaxVoltage,
-                    r.Success,
-                    DataModel.Processmodel.TVTestTestModel3.TVMaxCurrent,
-                    localizedTvInfo3,
-                    DataModel.Settingmodel.SETTING_DATA.TVMeterID3,
-                    r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus);
-            }
+                    r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus,
+                    stationCode: DataModel.Settingmodel.SETTING_DATA.StationCode,
+                    equipmentId: DataModel.Settingmodel.SETTING_DATA.MachineID);
+            }, skipPendingRegistration: r.PreStartReadbackFailed);
 
             if (!updateTvResult)
             {

@@ -1323,6 +1323,89 @@ namespace MES_ORACLE_DATABASE
         }
 
         /// <summary>
+        /// 保存可空母排过程行到 MES，供本轮无电测的 A/B 类归档使用。
+        /// 与 <see cref="SaveBusBarData"/> 写入同一张表、同一组 19 列；电测字段及未实测的阻值/压力可写 SQL NULL，
+        /// 所有文本字面量统一转义，既不会把本地 NULL 上传成 0，也不会因单引号破坏插入语句。
+        /// 现有 SaveBusBarData 签名与调用方完全不动。
+        /// </summary>
+        /// <param name="STATIONCODE">MES 工站号。</param>
+        /// <param name="EQUIPMENTID">MES 设备编号。</param>
+        /// <param name="PARTNOID">产品规格编码。</param>
+        /// <param name="WOCODE">产品工单号。</param>
+        /// <param name="SN">产品序列号。</param>
+        /// <param name="TAKEPHOTO1">前检拍照；未取得时为空。</param>
+        /// <param name="RES">接触电阻；B 类拦截轮未实测传 null。</param>
+        /// <param name="TVMAXVOLTAGE">耐压最大电压；本轮无电测传 null。</param>
+        /// <param name="DCW_STABLE_MAX_VOLTAGE">DCW 保压电压；本轮无电测传 null。</param>
+        /// <param name="TVMAXCURRENT">耐压最大电流；本轮无电测传 null。</param>
+        /// <param name="TVMETERID">耐压仪编号；本轮无电测传 null。</param>
+        /// <param name="TVINFO">归档标记（[NOTESTED] / [RETEST_LIMIT] 前缀）。</param>
+        /// <param name="TVRESULT">耐压结果；本轮无电测传 null。</param>
+        /// <param name="PRESSURE_MAX">压力最大值；B 类拦截轮未实测传 null。</param>
+        /// <param name="PRESSURE_AVERAGE">压力平均值；B 类拦截轮未实测传 null。</param>
+        /// <param name="PRESSURE_MIN">压力最小值；B 类拦截轮未实测传 null。</param>
+        /// <param name="PRESSURE_RESULT">压力判定；B 类拦截轮未实测传 null。</param>
+        /// <param name="TAKEPHOTO2">AOI 外观结果；CHECK1 阶段尚未检测传 null。</param>
+        /// <param name="RESULT">本轮综合结果文案。</param>
+        /// <returns>MES 插入成功时返回 true。</returns>
+        public static bool SaveNullableBusBarData(string STATIONCODE, string EQUIPMENTID, string PARTNOID, string WOCODE, string SN,
+            bool? TAKEPHOTO1, float? RES, float? TVMAXVOLTAGE, float? DCW_STABLE_MAX_VOLTAGE, float? TVMAXCURRENT,
+            string TVMETERID, string TVINFO, bool? TVRESULT,
+            UInt32? PRESSURE_MAX, UInt32? PRESSURE_AVERAGE, UInt32? PRESSURE_MIN, bool? PRESSURE_RESULT,
+            bool? TAKEPHOTO2, string RESULT)
+        {
+            try
+            {
+                string sql = "INSERT INTO SCADA_MES.\"BusbarCompressionData\" (STATIONCODE, EQUIPMENTID, PARTNOID, WOCODE, SN, TAKEPHOTO1, RES, TVMAXVOLTAGE, DCW_STABLE_MAX_VOLTAGE, TVMAXCURRENT, TVMETERID, TVINFO, TVRESULT, PRESSURE_MAX, PRESSURE_AVERAGE, PRESSURE_MIN, PRESSURE_RESULT, TAKEPHOTO2, RESULT) VALUES " +
+                    $"({SqlNullableText(STATIONCODE)}, {SqlNullableText(EQUIPMENTID)}, {SqlNullableText(PARTNOID)}, {SqlNullableText(WOCODE)}, {SqlNullableText(SN)}, " +
+                    $"{FormatNullableBool(TAKEPHOTO1)}, {FormatNullableFloat(RES)}, {FormatNullableFloat(TVMAXVOLTAGE)}, {FormatNullableFloat(DCW_STABLE_MAX_VOLTAGE)}, {FormatNullableFloat(TVMAXCURRENT)}, " +
+                    $"{SqlNullableText(TVMETERID)}, {SqlNullableText(TVINFO)}, {FormatNullableBool(TVRESULT)}, " +
+                    $"{FormatNullableUInt32(PRESSURE_MAX)}, {FormatNullableUInt32(PRESSURE_AVERAGE)}, {FormatNullableUInt32(PRESSURE_MIN)}, {FormatNullableBool(PRESSURE_RESULT)}, " +
+                    $"{FormatNullableBool(TAKEPHOTO2)}, {SqlNullableText(RESULT)})";
+
+                bool result = excutesql_mes(sql);
+                if (result)
+                {
+                    WriteError($"母排未测过程行保存成功: SN={SN}, 工位={STATIONCODE}, TVINFO={TVINFO}, 结果={RESULT}", "SaveNullableBusBarData");
+                }
+                else
+                {
+                    WriteError($"母排未测过程行保存失败: SN={SN}, 工位={STATIONCODE}, TVINFO={TVINFO}, 结果={RESULT}, SQL={sql}", "SaveNullableBusBarData");
+                }
+                return result;
+            }
+            catch (Exception ex)
+            {
+                WriteError($"母排未测过程行保存异常: SN={SN}, 工位={STATIONCODE}, TVINFO={TVINFO}, 结果={RESULT}, 异常={ex.Message}", "SaveNullableBusBarData");
+                return false;
+            }
+        }
+
+        /// <summary>可空布尔值转 Oracle 字面量（1 / 0 / NULL）。</summary>
+        private static string FormatNullableBool(bool? value)
+        {
+            return value.HasValue ? (value.Value ? "1" : "0") : "NULL";
+        }
+
+        /// <summary>可空浮点数转 Oracle 字面量，统一使用不变区域小数点，避免中文系统写成逗号。</summary>
+        private static string FormatNullableFloat(float? value)
+        {
+            return value.HasValue ? value.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) : "NULL";
+        }
+
+        /// <summary>可空 UInt32 转 Oracle 字面量。</summary>
+        private static string FormatNullableUInt32(UInt32? value)
+        {
+            return value.HasValue ? value.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) : "NULL";
+        }
+
+        /// <summary>可空文本转已转义的 Oracle 字面量；null 写 SQL NULL。</summary>
+        private static string SqlNullableText(string value)
+        {
+            return value == null ? "NULL" : "'" + EscapeMesSqlLiteral(value) + "'";
+        }
+
+        /// <summary>
         /// 保存 AOI 外观检测过程记录到 MES。
         /// AOI 记录只承载外观结果和产品身份信息；电阻、耐压、压力及电测仪表字段写入 NULL，
         /// 使 Navicat 整表导出时不会把 AOI 记录误读为 ACW 或 DCW 电测记录。

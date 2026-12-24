@@ -53,6 +53,51 @@ namespace SQLITEDATABASE
         }
 
         /// <summary>
+        /// 本轮扫码行的可空快照。
+        /// 与 <see cref="ElectricalTestProcessRow"/> 不同，所有实测/电测字段保留 NULL 语义：
+        /// 未测轮次上传 MES 时不能把本地 NULL 误转成 0。
+        /// </summary>
+        public sealed class NullableAttemptSnapshotRow
+        {
+            public long Id { get; set; }
+            public string StationCode { get; set; }
+            public string EquipmentId { get; set; }
+            public string PartNoId { get; set; }
+            public string WoCode { get; set; }
+            public string Sn { get; set; }
+            public bool? TakePhoto1 { get; set; }
+            public float? Res { get; set; }
+            public float? TVMaxVoltage { get; set; }
+            public float? DCStableMaxVoltage { get; set; }
+            public float? TVMaxCurrent { get; set; }
+            public string TVMeterID { get; set; }
+            public string TVInfo { get; set; }
+            public bool? TVResult { get; set; }
+            public UInt32? PressureMax { get; set; }
+            public UInt32? PressureAverage { get; set; }
+            public UInt32? PressureMin { get; set; }
+            public bool? PressureResult { get; set; }
+            public bool? TakePhoto2 { get; set; }
+            public string FailureCode { get; set; }
+            public string RiskLevel { get; set; }
+            public string FailureName { get; set; }
+        }
+
+        /// <summary>
+        /// 「已测待落库」持久状态行：仪器真测返回后、结果落库前登记，结果成功落到本轮行后清除。
+        /// 可扛程序重启，供 CHECK1 识别「真测过但结果丢失」并兜底判 NG2（TV_RESULT_LOST）。
+        /// </summary>
+        public sealed class TvResultPendingCommitRow
+        {
+            public string Sn { get; set; }
+            public string WoCode { get; set; }
+            public string TestMode { get; set; }
+            public long AttemptRowId { get; set; }
+            public string RegisteredAt { get; set; }
+            public string StationLabel { get; set; }
+        }
+
+        /// <summary>
         /// SQLite模块专用错误日志
         /// 独立文件存储，便于问题定位和统计分析
         /// 输出路径：
@@ -339,7 +384,9 @@ namespace SQLITEDATABASE
                     cmd.Parameters.AddWithValue("@station", STATIONCODE);
                     cmd.Parameters.AddWithValue("@stamp", dt.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
                     cmd.Parameters.AddWithValue("@start", dt.AddSeconds(-10).ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
-                    cmd.ExecuteNonQuery();
+                    int inserted = cmd.ExecuteNonQuery();
+                    // 新扫码建行即进入新一轮；清除上一轮未处理的「已测待落库」状态，防止跨轮误触发。
+                    if (inserted > 0) ClearTvResultPendingCommit(WOCODE, PARTNOID, SN);
                     return true;
                 }
             }
@@ -510,7 +557,8 @@ namespace SQLITEDATABASE
         /// 拍照留底后创建的占位记录通常尚未写入 TVInfo，ACW/DCW 第一次测试只能占用这类空白非 IR 行；
         /// 如果同 SN 已存在另一种耐压模式行，应由双测插入逻辑新增独立行，而不是覆盖已有模式。
         /// </summary>
-        private const string BlankNonIrTvInfoCondition = "((TVInfo IS NULL OR trim(TVInfo) = '') AND (TVInfo IS NULL OR TVInfo NOT LIKE '[IR]%'))";
+        private const string BlankNonIrTvInfoCondition = "((TVInfo IS NULL OR trim(TVInfo) = '') AND (TVInfo IS NULL OR TVInfo NOT LIKE '[IR]%') "
+            + "AND RISK_LEVEL IS NULL AND FAILURE_CODE IS NULL AND FAILURE_NAME IS NULL)";
 
         /// <summary>
         /// 从 TVInfo 前缀识别电测业务类型。
@@ -569,6 +617,53 @@ namespace SQLITEDATABASE
         private static string EscapeSqlLiteral(string value)
         {
             return (value ?? string.Empty).Replace("'", "''");
+        }
+
+        /// <summary>可空布尔解析：DB NULL、空串或非法值一律返回 null，不回退成 false/0。</summary>
+        private static bool? ParseNullableBool(object value)
+        {
+            string raw = value == null || value == DBNull.Value ? null : Convert.ToString(value, CultureInfo.InvariantCulture)?.Trim();
+            if (string.IsNullOrEmpty(raw)) return null;
+            if (raw == "1") return true;
+            if (raw == "0") return false;
+            bool parsed;
+            return bool.TryParse(raw, out parsed) ? (bool?)parsed : null;
+        }
+
+        /// <summary>可空单精度解析：DB NULL、空串或非法值一律返回 null，不回退成 0。</summary>
+        private static float? ParseNullableFloat(object value)
+        {
+            string raw = value == null || value == DBNull.Value ? null : Convert.ToString(value, CultureInfo.InvariantCulture)?.Trim();
+            if (string.IsNullOrEmpty(raw)) return null;
+            float parsed;
+            if (float.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out parsed) ||
+                float.TryParse(raw, NumberStyles.Float, CultureInfo.CurrentCulture, out parsed))
+            {
+                return parsed;
+            }
+            return null;
+        }
+
+        /// <summary>可空 UInt32 解析：DB NULL、空串或非法值一律返回 null，不回退成 0。</summary>
+        private static UInt32? ParseNullableUInt32(object value)
+        {
+            string raw = value == null || value == DBNull.Value ? null : Convert.ToString(value, CultureInfo.InvariantCulture)?.Trim();
+            if (string.IsNullOrEmpty(raw)) return null;
+            UInt32 integerValue;
+            if (UInt32.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out integerValue) ||
+                UInt32.TryParse(raw, NumberStyles.Integer, CultureInfo.CurrentCulture, out integerValue))
+            {
+                return integerValue;
+            }
+            decimal number;
+            if (!decimal.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out number)
+                && !decimal.TryParse(raw, NumberStyles.Float, CultureInfo.CurrentCulture, out number))
+            {
+                return null;
+            }
+            if (number < 0) return null;
+            if (number >= UInt32.MaxValue) return UInt32.MaxValue;
+            return Convert.ToUInt32(number);
         }
 
         private static float ParseDbFloat(object value)
@@ -760,7 +855,9 @@ namespace SQLITEDATABASE
         /// <param name="TVMeterID">测试仪器编号（标识是哪台耐压仪）</param>
         /// <param name="dcStableMaxVoltage">DCW 保压阶段首次进入 Dwell 满 2 秒后的最大电压，单位 V；ACW、IR 或无有效采样时为空。</param>
         /// <param name="terminalStatus">仪器确认的 ACW/DCW 原码，与 TVInfo 同行写入。通信异常和测前失败传空以清除残留。</param>
-        public static bool UpdateTV(string WOCODE, string PARTNOID, string SN, float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID, float? dcStableMaxVoltage = null, string terminalStatus = null)
+        /// <param name="stationCode">本轮工站代码；新建本轮结果行时优先使用，为空则读取本轮扫码行。</param>
+        /// <param name="equipmentId">本轮设备编号；新建本轮结果行时优先使用，为空则读取本轮扫码行。</param>
+        public static bool UpdateTV(string WOCODE, string PARTNOID, string SN, float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID, float? dcStableMaxVoltage = null, string terminalStatus = null, string stationCode = null, string equipmentId = null)
         {
             try
             {
@@ -792,27 +889,33 @@ namespace SQLITEDATABASE
                         }
                     }
 
-                    long sameModeId = GetLatestBusbarRecordId(_connstr, $"sn='{escapedSn}' AND TVInfo LIKE '{tvModePrefix}%'");
-                    if (sameModeId <= 0)
-                    {
-                        WriteErrorLog("[追踪]UpdateTV-未找到耐压可更新记录",
-                            $"mode={tvModePrefix}, 未找到最新空白非IR行，也未找到同模式兼容行",
-                            SN, WOCODE);
-                        return false;
-                    }
+                    // 找不到空白占位行时，绝不回退覆盖同 SN 上一轮同模式电测行（会抹掉历史记录并使本轮扫码行仍空白）。
+                    // 改为新建本轮结果行并记告警日志，给出本轮扫码行 ID、最新行 ID、模式，便于排查占位行缺失原因。
+                    long latestAttemptId = placeholderId;
+                    long latestRowId = GetLatestBusbarRecordId(_connstr, $"sn='{escapedSn}'");
+                    if (latestAttemptId <= 0) latestAttemptId = latestRowId;
+                    WriteErrorLog("[告警]UpdateTV-未找到空白占位行，新建本轮结果行",
+                        $"mode={tvModePrefix}, 本轮扫码行ID={latestAttemptId}, 最新行ID={latestRowId}, "
+                        + "线索=可能未重新扫码建账/占位行已被提前判定或写入TVInfo/标记行占用占位",
+                        SN, WOCODE);
 
-                    string updateSameMode = $"UPDATE BusbarCompressionData SET {updateSet} WHERE ID={sameModeId}";
-                    int sameModeCount = excute_sql(updateSameMode, _connstr);
-                    if (sameModeCount > 0)
+                    string rowStationCode;
+                    string rowEquipmentId;
+                    ResolveTvRowIdentity(_connstr, escapedSn, stationCode, equipmentId,
+                        out rowStationCode, out rowEquipmentId);
+                    bool created = InsertElectricalTestRecord(WOCODE, PARTNOID, SN, rowStationCode, rowEquipmentId,
+                        RES, MaxVoltage, TVResult, MaxCurrent, TVInfo, TVMeterID,
+                        "UpdateTV-新建本轮结果行", dcStableMaxVoltage, terminalStatus);
+                    if (created)
                     {
-                        WriteErrorLog("[追踪]UpdateTV-回退写入同模式行",
-                            $"hitId={sameModeId}, mode={tvModePrefix}, affectedRows={sameModeCount}, RES={FormatSqlNumber(RES)}",
+                        WriteErrorLog("[追踪]UpdateTV-新建本轮结果行成功",
+                            $"mode={tvModePrefix}, 本轮扫码行ID={latestAttemptId}, RES={FormatSqlNumber(RES)}",
                             SN, WOCODE);
                         return true;
                     }
 
-                    WriteErrorLog("[追踪]UpdateTV-同模式行写入未命中",
-                        $"hitId={sameModeId}, mode={tvModePrefix}, affectedRows={sameModeCount}",
+                    WriteErrorLog("[告警]UpdateTV-新建本轮结果行失败",
+                        $"mode={tvModePrefix}, 本轮扫码行ID={latestAttemptId}, 最新行ID={latestRowId}",
                         SN, WOCODE);
                     return false;
                 }
@@ -826,6 +929,37 @@ namespace SQLITEDATABASE
                 WriteErrorLog("[数据库异常]UpdateTV失败", $"异常: {ex.Message}", SN, WOCODE);
             }
             return false;
+        }
+
+        /// <summary>
+        /// 为 UpdateTV 新建本轮结果行解析身份字段（工位、设备）：优先用调用方传入值，其次取本轮扫码行，
+        /// 保证新建行带齐工单、料号、SN、工位、设备、时间等身份字段。
+        /// </summary>
+        private static void ResolveTvRowIdentity(string connstring, string escapedSn,
+            string stationCode, string equipmentId, out string rowStationCode, out string rowEquipmentId)
+        {
+            rowStationCode = stationCode;
+            rowEquipmentId = equipmentId;
+            if (!string.IsNullOrWhiteSpace(rowStationCode) && !string.IsNullOrWhiteSpace(rowEquipmentId)) return;
+            try
+            {
+                string sql = $"SELECT STATIONCODE, EQUIPMENTID FROM BusbarCompressionData "
+                    + $"WHERE ID=(SELECT MAX(ID) FROM BusbarCompressionData WHERE sn='{escapedSn}' AND {NonIrTvInfoCondition})";
+                DataTable dt = Read(sql, connstring);
+                if (dt != null && dt.Rows.Count == 1)
+                {
+                    if (string.IsNullOrWhiteSpace(rowStationCode) && dt.Rows[0]["STATIONCODE"] != DBNull.Value)
+                        rowStationCode = Convert.ToString(dt.Rows[0]["STATIONCODE"]);
+                    if (string.IsNullOrWhiteSpace(rowEquipmentId) && dt.Rows[0]["EQUIPMENTID"] != DBNull.Value)
+                        rowEquipmentId = Convert.ToString(dt.Rows[0]["EQUIPMENTID"]);
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteErrorLog("[追踪]ResolveTvRowIdentity-读取本轮身份失败", $"异常: {ex.Message}");
+            }
+            rowStationCode = rowStationCode ?? string.Empty;
+            rowEquipmentId = rowEquipmentId ?? string.Empty;
         }
 
         /// <summary>
@@ -1057,9 +1191,9 @@ namespace SQLITEDATABASE
                     pressureResult = TryParseDbBool(dt.Rows[0]["PRESSURE_RESULT"]);
                 }
 
-                // 插入新记录
+                // 插入新记录；身份字段统一转义，时间统一不变区域格式，与 CREATENEWLINE 口径一致
                 string sqlInsert = $"INSERT INTO BusbarCompressionData(PARTNOID,WOCODE,SN,EQUIPMENTID,STATIONCODE,DATETIME,TAKEPHOTO1,RES,TVMAXVOLTAGE,DCW_STABLE_MAX_VOLTAGE,TVMAXCURRENT,TVRESULT,TVMeterID,TVInfo,TV_TERMINAL_CODE,PRESSURE_MAX,PRESSURE_AVERAGE,PRESSURE_MIN,PRESSURE_RESULT) " +
-                    $"VALUES('{PARTNOID}','{WOCODE}','{SN}','{EQUIPMENTID}','{STATIONCODE}','{DateTime.Now}',{(takePhoto1 ? 1 : 0)},{RES},{MaxVoltage},{(dcStableMaxVoltage.HasValue ? FormatSqlNumber(dcStableMaxVoltage.Value) : "NULL")},{MaxCurrent},{(TVResult ? 1 : 0)},'{EscapeSqlLiteral(TVMeterID)}','{EscapeSqlLiteral(TVInfo)}',{TerminalStatusSql(terminalStatus)},{pressureMax},{pressureAvg},{pressureMin},{(pressureResult ? 1 : 0)})";
+                    $"VALUES('{EscapeSqlLiteral(PARTNOID)}','{EscapeSqlLiteral(WOCODE)}','{EscapeSqlLiteral(SN)}','{EscapeSqlLiteral(EQUIPMENTID)}','{EscapeSqlLiteral(STATIONCODE)}','{DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture)}',{(takePhoto1 ? 1 : 0)},{FormatSqlNumber(RES)},{FormatSqlNumber(MaxVoltage)},{(dcStableMaxVoltage.HasValue ? FormatSqlNumber(dcStableMaxVoltage.Value) : "NULL")},{FormatSqlNumber(MaxCurrent)},{(TVResult ? 1 : 0)},'{EscapeSqlLiteral(TVMeterID)}','{EscapeSqlLiteral(TVInfo)}',{TerminalStatusSql(terminalStatus)},{FormatSqlNumber(pressureMax)},{FormatSqlNumber(pressureAvg)},{FormatSqlNumber(pressureMin)},{(pressureResult ? 1 : 0)})";
 
                 int c = excute_sql(sqlInsert, _connstr);
                 if (c > 0)
@@ -1354,6 +1488,222 @@ namespace SQLITEDATABASE
             {
                 WriteErrorLog("[数据库异常]GetLatestStandardAttemptRecordId失败", $"异常: {ex.Message}", SN, WOCODE);
                 return -1;
+            }
+        }
+
+        /// <summary>
+        /// 按精确 rowId 读取本轮扫码行的可空快照，用于「本轮无电测」上传分支。
+        /// 不按 TVInfo 前缀过滤，也不跨轮次取最新行；若目标行已是 ACW/DCW/IR/AOI 电测行则返回 null，
+        /// 防止把历史电测行或已有电测证据误当未测行上传。所有空字段保持 NULL 语义。
+        /// </summary>
+        /// <param name="WOCODE">当前产品工单号，用于定位本地工单数据库。</param>
+        /// <param name="PARTNOID">当前产品规格编码。</param>
+        /// <param name="SN">当前产品序列号，用于校验目标行归属。</param>
+        /// <param name="rowId">本轮扫码行 ID。</param>
+        /// <returns>本轮扫码行快照；行不存在或属于电测行时返回 null。</returns>
+        public static NullableAttemptSnapshotRow GetStandardAttemptSnapshotRow(string WOCODE, string PARTNOID, string SN, long rowId)
+        {
+            if (rowId <= 0 || string.IsNullOrWhiteSpace(SN)) return null;
+            try
+            {
+                string connstring = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
+                if (string.IsNullOrEmpty(connstring)) return null;
+
+                string sql = "SELECT ID, STATIONCODE, EQUIPMENTID, PARTNOID, WOCODE, SN, TAKEPHOTO1, RES, "
+                    + "TVMAXVOLTAGE, DCW_STABLE_MAX_VOLTAGE, TVMAXCURRENT, TVMeterID, TVInfo, TVRESULT, "
+                    + "PRESSURE_MAX, PRESSURE_AVERAGE, PRESSURE_MIN, PRESSURE_RESULT, TAKEPHOTO2, "
+                    + "FAILURE_CODE, RISK_LEVEL, FAILURE_NAME "
+                    + "FROM BusbarCompressionData WHERE ID=@id AND SN=@sn";
+                DataTable dt;
+                using (var db = new SQLiteConnection(connstring + ";Default Timeout=3"))
+                using (var cmd = new SQLiteCommand(sql, db))
+                {
+                    db.Open();
+                    cmd.Parameters.AddWithValue("@id", rowId);
+                    cmd.Parameters.AddWithValue("@sn", SN);
+                    dt = new DataTable();
+                    using (var adapter = new SQLiteDataAdapter(cmd))
+                    {
+                        adapter.Fill(dt);
+                    }
+                }
+                if (dt == null || dt.Rows.Count != 1) return null;
+
+                DataRow r = dt.Rows[0];
+                string tvInfo = r["TVInfo"] == DBNull.Value ? null : Convert.ToString(r["TVInfo"]);
+                if (!string.IsNullOrEmpty(tvInfo)
+                    && (tvInfo.StartsWith("[ACW]", StringComparison.OrdinalIgnoreCase)
+                        || tvInfo.StartsWith("[DCW]", StringComparison.OrdinalIgnoreCase)
+                        || tvInfo.StartsWith("[IR]", StringComparison.OrdinalIgnoreCase)
+                        || tvInfo.StartsWith("[AOI]", StringComparison.OrdinalIgnoreCase)))
+                {
+                    WriteErrorLog("[追踪]GetStandardAttemptSnapshotRow-拒绝电测行",
+                        $"rowId={rowId}, TVInfo={tvInfo}", SN, WOCODE);
+                    return null;
+                }
+
+                long id;
+                long.TryParse(Convert.ToString(r["ID"]), out id);
+                return new NullableAttemptSnapshotRow
+                {
+                    Id = id,
+                    StationCode = r["STATIONCODE"] == DBNull.Value ? null : Convert.ToString(r["STATIONCODE"]),
+                    EquipmentId = r["EQUIPMENTID"] == DBNull.Value ? null : Convert.ToString(r["EQUIPMENTID"]),
+                    PartNoId = r["PARTNOID"] == DBNull.Value ? null : Convert.ToString(r["PARTNOID"]),
+                    WoCode = r["WOCODE"] == DBNull.Value ? null : Convert.ToString(r["WOCODE"]),
+                    Sn = r["SN"] == DBNull.Value ? null : Convert.ToString(r["SN"]),
+                    TakePhoto1 = ParseNullableBool(r["TAKEPHOTO1"]),
+                    Res = ParseNullableFloat(r["RES"]),
+                    TVMaxVoltage = ParseNullableFloat(r["TVMAXVOLTAGE"]),
+                    DCStableMaxVoltage = ParseNullableFloat(r["DCW_STABLE_MAX_VOLTAGE"]),
+                    TVMaxCurrent = ParseNullableFloat(r["TVMAXCURRENT"]),
+                    TVMeterID = r["TVMeterID"] == DBNull.Value ? null : Convert.ToString(r["TVMeterID"]),
+                    TVInfo = tvInfo,
+                    TVResult = ParseNullableBool(r["TVRESULT"]),
+                    PressureMax = ParseNullableUInt32(r["PRESSURE_MAX"]),
+                    PressureAverage = ParseNullableUInt32(r["PRESSURE_AVERAGE"]),
+                    PressureMin = ParseNullableUInt32(r["PRESSURE_MIN"]),
+                    PressureResult = ParseNullableBool(r["PRESSURE_RESULT"]),
+                    TakePhoto2 = ParseNullableBool(r["TAKEPHOTO2"]),
+                    FailureCode = r["FAILURE_CODE"] == DBNull.Value ? null : Convert.ToString(r["FAILURE_CODE"]),
+                    RiskLevel = r["RISK_LEVEL"] == DBNull.Value ? null : Convert.ToString(r["RISK_LEVEL"]),
+                    FailureName = r["FAILURE_NAME"] == DBNull.Value ? null : Convert.ToString(r["FAILURE_NAME"])
+                };
+            }
+            catch (Exception ex)
+            {
+                WriteErrorLog("[数据库异常]GetStandardAttemptSnapshotRow失败", $"rowId={rowId}, 异常: {ex.Message}", SN, WOCODE);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// MES 上传成功后按 rowId 回写本轮「未测」TVInfo 标记，同时作为本轮已上传的幂等标志。
+        /// 仅允许更新 TVInfo 为空或已是同一标记的行；绝不覆盖已有电测行（[ACW]/[DCW]/[IR]/[AOI]）。
+        /// 调用时机必须在 MES 写入成功之后：MES 失败时不回写，保留下次重试机会。
+        /// </summary>
+        /// <param name="WOCODE">当前产品工单号。</param>
+        /// <param name="PARTNOID">当前产品规格编码。</param>
+        /// <param name="SN">当前产品序列号，用于校验目标行归属。</param>
+        /// <param name="rowId">本轮扫码行 ID。</param>
+        /// <param name="marker">与 MES 一致的 TVInfo 标记。</param>
+        /// <returns>确实更新了目标行时返回 true。</returns>
+        public static bool UpdateProcessTvInfoMarker(string WOCODE, string PARTNOID, string SN, long rowId, string marker)
+        {
+            if (rowId <= 0 || string.IsNullOrWhiteSpace(marker) || string.IsNullOrWhiteSpace(SN)) return false;
+            try
+            {
+                string connstring = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
+                if (string.IsNullOrEmpty(connstring)) return false;
+
+                const string sql = @"UPDATE BusbarCompressionData SET TVInfo=@marker
+                    WHERE ID=@id AND SN=@sn
+                      AND (TVInfo IS NULL OR TRIM(TVInfo)='' OR TVInfo=@marker)
+                      AND (TVInfo IS NULL OR (TVInfo NOT LIKE '[ACW]%' AND TVInfo NOT LIKE '[DCW]%'
+                        AND TVInfo NOT LIKE '[IR]%' AND TVInfo NOT LIKE '[AOI]%'))";
+                using (var db = new SQLiteConnection(connstring + ";Default Timeout=3"))
+                using (var cmd = new SQLiteCommand(sql, db))
+                {
+                    db.Open();
+                    cmd.Parameters.AddWithValue("@marker", marker);
+                    cmd.Parameters.AddWithValue("@id", rowId);
+                    cmd.Parameters.AddWithValue("@sn", SN);
+                    return cmd.ExecuteNonQuery() == 1;
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteErrorLog("[数据库异常]UpdateProcessTvInfoMarker失败", $"rowId={rowId}, 异常: {ex.Message}", SN, WOCODE);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 判断本轮电测行是否已成功上传 MES（正常路径幂等标志，不改 TVInfo 电测语义）。
+        /// 仅在 MES 写入成功后才置位；MES 失败时保持未置位，允许下次 CHECK1 补传。
+        /// </summary>
+        public static bool IsMesUploaded(string WOCODE, string PARTNOID, string SN, long rowId)
+        {
+            if (rowId <= 0) return false;
+            try
+            {
+                string connstring = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
+                if (string.IsNullOrEmpty(connstring)) return false;
+                const string sql = "SELECT MES_UPLOADED FROM BusbarCompressionData WHERE ID=@id";
+                using (var db = new SQLiteConnection(connstring + ";Default Timeout=3"))
+                using (var cmd = new SQLiteCommand(sql, db))
+                {
+                    db.Open();
+                    cmd.Parameters.AddWithValue("@id", rowId);
+                    object value = cmd.ExecuteScalar();
+                    return value != null && value != DBNull.Value && Convert.ToString(value).Trim() == "1";
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteErrorLog("[追踪]IsMesUploaded失败", $"rowId={rowId}, 异常: {ex.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>按 rowId 标记本轮电测行已成功上传 MES；供重复 CHECK1 / MES 失败重试幂等判断。</summary>
+        public static bool MarkMesUploaded(string WOCODE, string PARTNOID, string SN, long rowId)
+        {
+            if (rowId <= 0 || string.IsNullOrWhiteSpace(SN)) return false;
+            try
+            {
+                string connstring = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
+                if (string.IsNullOrEmpty(connstring)) return false;
+                const string sql = "UPDATE BusbarCompressionData SET MES_UPLOADED=1 WHERE ID=@id AND SN=@sn";
+                using (var db = new SQLiteConnection(connstring + ";Default Timeout=3"))
+                using (var cmd = new SQLiteCommand(sql, db))
+                {
+                    db.Open();
+                    cmd.Parameters.AddWithValue("@id", rowId);
+                    cmd.Parameters.AddWithValue("@sn", SN);
+                    return cmd.ExecuteNonQuery() == 1;
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteErrorLog("[告警]MarkMesUploaded失败", $"rowId={rowId}, 异常: {ex.Message}", SN, WOCODE);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// B 类复测入口拦截轮：清空本轮扫码行的阻值与压力残留值，保证本地与 MES 均为 NULL。
+        /// 按 rowId 限定且仅影响 FAILURE_CODE=RETEST_LIMIT 的拦截行，绝不触碰历史电测行。
+        /// </summary>
+        /// <param name="WOCODE">当前产品工单号。</param>
+        /// <param name="PARTNOID">当前产品规格编码。</param>
+        /// <param name="SN">当前产品序列号。</param>
+        /// <param name="rowId">本轮扫码行 ID。</param>
+        /// <returns>清空成功返回 true。</returns>
+        public static bool ClearInterceptedAttemptMeasuredValues(string WOCODE, string PARTNOID, string SN, long rowId)
+        {
+            if (rowId <= 0 || string.IsNullOrWhiteSpace(SN)) return false;
+            try
+            {
+                string connstring = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
+                if (string.IsNullOrEmpty(connstring)) return false;
+
+                const string sql = @"UPDATE BusbarCompressionData
+                    SET RES=NULL, PRESSURE_MAX=NULL, PRESSURE_AVERAGE=NULL, PRESSURE_MIN=NULL, PRESSURE_RESULT=NULL
+                    WHERE ID=@id AND SN=@sn AND FAILURE_CODE='RETEST_LIMIT'";
+                using (var db = new SQLiteConnection(connstring + ";Default Timeout=3"))
+                using (var cmd = new SQLiteCommand(sql, db))
+                {
+                    db.Open();
+                    cmd.Parameters.AddWithValue("@id", rowId);
+                    cmd.Parameters.AddWithValue("@sn", SN);
+                    return cmd.ExecuteNonQuery() == 1;
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteErrorLog("[数据库异常]ClearInterceptedAttemptMeasuredValues失败", $"rowId={rowId}, 异常: {ex.Message}", SN, WOCODE);
+                return false;
             }
         }
 
@@ -1804,6 +2154,7 @@ namespace SQLITEDATABASE
                     AddColumnIfMissing(connection, existing, "FAILURE_NAME", "TEXT NULL");
                     AddColumnIfMissing(connection, existing, "RISK_LEVEL", "TEXT NULL");
                     AddColumnIfMissing(connection, existing, "RETEST_SEQ", "INTEGER NULL");
+                    AddColumnIfMissing(connection, existing, "MES_UPLOADED", "INTEGER NULL");
                     // 同 SN 最新行及历史隔离检查共用索引，工单增长时避免每个入口扫描全表。
                     using (var index = new SQLiteCommand("CREATE INDEX IF NOT EXISTS IX_Busbar_SN_ID ON BusbarCompressionData(SN,ID)", connection))
                         index.ExecuteNonQuery();
@@ -2809,6 +3160,388 @@ namespace SQLITEDATABASE
                 WriteErrorLog("[数据库异常]判定保存失败",
                     $"流程=CHECK归档, 项目={failureCode}, 分流={riskLevel}, 耗时={elapsed.ElapsedMilliseconds}ms, 异常={ex.GetType().Name}, 原因={ex.Message}", SN, WOCODE);
                 return false;
+            }
+        }
+
+        /// <summary>
+        /// 只读查询电测入口已用次数，供 CHECK1 绕站时识别「次数已满」。
+        /// 与 <see cref="CheckAndCountEntry"/> 使用同一张 RetestEntryCounter 表、同一列和同一过滤口径，
+        /// 只做 SELECT，绝不新建表或累加计数。工单库不可用或查询异常时返回 false，由调用方保持原判定。
+        /// </summary>
+        /// <param name="WOCODE">扫码工单，隔离范围限该工单库。</param>
+        /// <param name="PARTNOID">工单对应的产品料号。</param>
+        /// <param name="SN">本轮产品序列号。</param>
+        /// <param name="processScope">持久化统计类别；电测入口为 ELECTRICAL。</param>
+        /// <param name="entryCount">已放行次数；查询不可用时为 0。</param>
+        /// <returns>成功读到次数时返回 true。</returns>
+        public static bool TryGetRetestEntryCount(string WOCODE, string PARTNOID, string SN, string processScope, out int entryCount)
+        {
+            entryCount = 0;
+            if (string.IsNullOrWhiteSpace(WOCODE) || string.IsNullOrWhiteSpace(SN)
+                || !File.Exists(Path.Combine(Environment.CurrentDirectory, "数据库", WOCODE + ".db")))
+            {
+                return false;
+            }
+            string cs = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
+            if (string.IsNullOrEmpty(cs)) return false;
+            try
+            {
+                using (var db = new SQLiteConnection(cs + ";Default Timeout=3"))
+                {
+                    db.Open();
+                    using (var cmd = db.CreateCommand())
+                    {
+                        cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='RetestEntryCounter'";
+                        if (cmd.ExecuteScalar() == null) return false;
+                        cmd.CommandText = "SELECT ENTRY_COUNT FROM RetestEntryCounter WHERE SN=@sn AND PROCESS_SCOPE=@scope";
+                        cmd.Parameters.AddWithValue("@sn", SN);
+                        cmd.Parameters.AddWithValue("@scope", processScope);
+                        object value = cmd.ExecuteScalar();
+                        if (value == null || value == DBNull.Value) return true;
+                        entryCount = Convert.ToInt32(value, CultureInfo.InvariantCulture);
+                        return true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                entryCount = 0;
+                WriteErrorLog("[数据库异常]只读入口次数查询失败", $"类别={processScope}, 异常={ex.Message}", SN, WOCODE);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 登记「已测待落库」持久状态：仪器真测返回电测结果、准备落库时调用，仅真测路径触发。
+        /// 仅放行进入口、仪器忙、参数下发/回读失败不调用；登记后即使程序重启，CHECK1 仍可查到。
+        /// </summary>
+        /// <param name="WOCODE">工单号，用于定位工单库。</param>
+        /// <param name="PARTNOID">料号，保持接口一致。</param>
+        /// <param name="SN">本轮产品序列号。</param>
+        /// <param name="testMode">电测模式（ACW / DCW / IR）。</param>
+        /// <param name="attemptRowId">本轮扫码行 ID；无占位行时为 -1。</param>
+        /// <param name="stationLabel">工位标签，仅用于追溯日志。</param>
+        /// <returns>登记成功返回 true。</returns>
+        public static bool RegisterTvResultPendingCommit(string WOCODE, string PARTNOID, string SN,
+            string testMode, long attemptRowId, string stationLabel)
+        {
+            if (string.IsNullOrWhiteSpace(WOCODE) || string.IsNullOrWhiteSpace(SN)) return false;
+            try
+            {
+                string cs = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
+                if (string.IsNullOrEmpty(cs)) return false;
+                using (var db = new SQLiteConnection(cs + ";Default Timeout=3"))
+                {
+                    db.Open();
+                    using (var cmd = db.CreateCommand())
+                    {
+                        cmd.CommandText = @"CREATE TABLE IF NOT EXISTS TvResultPendingCommit(
+                            SN TEXT NOT NULL, WOCODE TEXT NOT NULL, TEST_MODE TEXT NOT NULL,
+                            ATTEMPT_ROW_ID INTEGER NOT NULL, REGISTERED_AT TEXT NOT NULL, STATION_LABEL TEXT,
+                            PRIMARY KEY(SN, WOCODE, TEST_MODE, ATTEMPT_ROW_ID))";
+                        cmd.ExecuteNonQuery();
+                        // 双测两个模式共用同一轮起点：若本轮已有待落库记录，沿用其最小的本轮扫码行 ID，
+                        // 避免第二项登记时把 attemptRowId 写成第二项新行导致 CHECK1 匹配失配。
+                        cmd.CommandText = "SELECT MIN(ATTEMPT_ROW_ID) FROM TvResultPendingCommit WHERE SN=@sn AND WOCODE=@wo AND ATTEMPT_ROW_ID>=0";
+                        cmd.Parameters.AddWithValue("@sn", SN);
+                        cmd.Parameters.AddWithValue("@wo", WOCODE);
+                        object existingAttempt = cmd.ExecuteScalar();
+                        long roundAttemptId = attemptRowId;
+                        if (existingAttempt != null && existingAttempt != DBNull.Value)
+                        {
+                            long existingId;
+                            if (long.TryParse(Convert.ToString(existingAttempt), out existingId)
+                                && existingId > 0 && (roundAttemptId <= 0 || existingId <= roundAttemptId))
+                            {
+                                roundAttemptId = existingId;
+                            }
+                        }
+                        cmd.CommandText = @"INSERT OR REPLACE INTO TvResultPendingCommit
+                            (SN, WOCODE, TEST_MODE, ATTEMPT_ROW_ID, REGISTERED_AT, STATION_LABEL)
+                            VALUES(@sn,@wo,@mode,@attempt,@stamp,@station)";
+                        cmd.Parameters.AddWithValue("@sn", SN);
+                        cmd.Parameters.AddWithValue("@wo", WOCODE);
+                        cmd.Parameters.AddWithValue("@mode", testMode ?? string.Empty);
+                        cmd.Parameters.AddWithValue("@attempt", roundAttemptId);
+                        cmd.Parameters.AddWithValue("@stamp", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
+                        cmd.Parameters.AddWithValue("@station", (object)stationLabel ?? DBNull.Value);
+                        return cmd.ExecuteNonQuery() == 1;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteErrorLog("[告警]RegisterTvResultPendingCommit失败", $"mode={testMode}, attemptRowId={attemptRowId}, 异常={ex.Message}", SN, WOCODE);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 清除「已测待落库」状态：结果成功落到本轮行后调用，或 CHECK1 处理完落库异常后调用。
+        /// 不传模式和行 ID 时清除该 SN 的全部待落库状态，避免下一轮误触发。
+        /// </summary>
+        /// <returns>SQL 执行无异常返回 true；清除失败返回 false，由调用方记告警日志。</returns>
+        public static bool ClearTvResultPendingCommit(string WOCODE, string PARTNOID, string SN,
+            string testMode = null, long? attemptRowId = null)
+        {
+            if (string.IsNullOrWhiteSpace(SN)) return false;
+            try
+            {
+                string cs = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
+                if (string.IsNullOrEmpty(cs)) return false;
+                using (var db = new SQLiteConnection(cs + ";Default Timeout=3"))
+                {
+                    db.Open();
+                    using (var cmd = db.CreateCommand())
+                    {
+                        cmd.CommandText = @"CREATE TABLE IF NOT EXISTS TvResultPendingCommit(
+                            SN TEXT NOT NULL, WOCODE TEXT NOT NULL, TEST_MODE TEXT NOT NULL,
+                            ATTEMPT_ROW_ID INTEGER NOT NULL, REGISTERED_AT TEXT NOT NULL, STATION_LABEL TEXT,
+                            PRIMARY KEY(SN, WOCODE, TEST_MODE, ATTEMPT_ROW_ID))";
+                        cmd.ExecuteNonQuery();
+                        string sql = "DELETE FROM TvResultPendingCommit WHERE SN=@sn";
+                        cmd.Parameters.AddWithValue("@sn", SN);
+                        if (!string.IsNullOrWhiteSpace(WOCODE))
+                        {
+                            sql += " AND WOCODE=@wo";
+                            cmd.Parameters.AddWithValue("@wo", WOCODE);
+                        }
+                        if (!string.IsNullOrWhiteSpace(testMode))
+                        {
+                            sql += " AND TEST_MODE=@mode";
+                            cmd.Parameters.AddWithValue("@mode", testMode);
+                        }
+                        if (attemptRowId.HasValue)
+                        {
+                            sql += " AND ATTEMPT_ROW_ID=@attempt";
+                            cmd.Parameters.AddWithValue("@attempt", attemptRowId.Value);
+                        }
+                        cmd.CommandText = sql;
+                        cmd.ExecuteNonQuery();
+                        return true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteErrorLog("[告警]ClearTvResultPendingCommit失败",
+                    $"mode={testMode}, attemptRowId={attemptRowId}, 异常={ex.Message}", SN, WOCODE);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 查询本轮是否存在「已测待落库」状态。要求登记时的本轮扫码行 ID 与当前一致，避免上一轮残留误触发；
+        /// 无占位行时（attemptRowId &lt;= 0）只匹配同样无占位行的登记。
+        /// 状态表不存在或查询异常时返回 false，不影响未测分支原有判定。
+        /// </summary>
+        public static bool HasTvResultPendingCommit(string WOCODE, string PARTNOID, string SN,
+            long attemptRowId, out TvResultPendingCommitRow row)
+        {
+            row = null;
+            if (string.IsNullOrWhiteSpace(SN)) return false;
+            try
+            {
+                string cs = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
+                if (string.IsNullOrEmpty(cs)) return false;
+                using (var db = new SQLiteConnection(cs + ";Default Timeout=3"))
+                using (var cmd = db.CreateCommand())
+                {
+                    db.Open();
+                    cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='TvResultPendingCommit'";
+                    if (cmd.ExecuteScalar() == null) return false;
+                    cmd.CommandText = @"SELECT SN, WOCODE, TEST_MODE, ATTEMPT_ROW_ID, REGISTERED_AT, STATION_LABEL
+                        FROM TvResultPendingCommit WHERE SN=@sn
+                          AND ((@attempt<=0 AND ATTEMPT_ROW_ID<=0) OR ATTEMPT_ROW_ID=@attempt)
+                        ORDER BY REGISTERED_AT DESC LIMIT 1";
+                    cmd.Parameters.AddWithValue("@sn", SN);
+                    cmd.Parameters.AddWithValue("@attempt", attemptRowId);
+                    using (var reader = cmd.ExecuteReader())
+                    {
+                        if (!reader.Read()) return false;
+                        long parsedId;
+                        long.TryParse(Convert.ToString(reader["ATTEMPT_ROW_ID"]), out parsedId);
+                        row = new TvResultPendingCommitRow
+                        {
+                            Sn = reader["SN"] == DBNull.Value ? null : Convert.ToString(reader["SN"]),
+                            WoCode = reader["WOCODE"] == DBNull.Value ? null : Convert.ToString(reader["WOCODE"]),
+                            TestMode = reader["TEST_MODE"] == DBNull.Value ? null : Convert.ToString(reader["TEST_MODE"]),
+                            AttemptRowId = parsedId,
+                            RegisteredAt = reader["REGISTERED_AT"] == DBNull.Value ? null : Convert.ToString(reader["REGISTERED_AT"]),
+                            StationLabel = reader["STATION_LABEL"] == DBNull.Value ? null : Convert.ToString(reader["STATION_LABEL"])
+                        };
+                        return true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteErrorLog("[告警]HasTvResultPendingCommit失败", $"attemptRowId={attemptRowId}, 异常={ex.Message}", SN, WOCODE);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 读取本轮全部「已测待落库」状态行（含双测各模式），供 CHECK1 逐模式核对缺失项。
+        /// 按本轮扫码行 ID 上界过滤：登记行 ID 不大于当前最新非 IR 行 ID 才算本轮；
+        /// 新扫码建行时会清除上一轮待落库状态，避免跨轮误触发。
+        /// </summary>
+        public static List<TvResultPendingCommitRow> GetTvResultPendingCommitRows(string WOCODE, string PARTNOID,
+            string SN, long latestRowId)
+        {
+            var rows = new List<TvResultPendingCommitRow>();
+            if (string.IsNullOrWhiteSpace(SN)) return rows;
+            try
+            {
+                string cs = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
+                if (string.IsNullOrEmpty(cs)) return rows;
+                using (var db = new SQLiteConnection(cs + ";Default Timeout=3"))
+                using (var cmd = db.CreateCommand())
+                {
+                    db.Open();
+                    cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='TvResultPendingCommit'";
+                    if (cmd.ExecuteScalar() == null) return rows;
+                    cmd.CommandText = @"SELECT SN, WOCODE, TEST_MODE, ATTEMPT_ROW_ID, REGISTERED_AT, STATION_LABEL
+                        FROM TvResultPendingCommit WHERE SN=@sn
+                          AND ((@latest<=0 AND ATTEMPT_ROW_ID<=0) OR ATTEMPT_ROW_ID<=@latest)
+                        ORDER BY ATTEMPT_ROW_ID, TEST_MODE";
+                    cmd.Parameters.AddWithValue("@sn", SN);
+                    cmd.Parameters.AddWithValue("@latest", latestRowId);
+                    using (var reader = cmd.ExecuteReader())
+                    {
+                        while (reader.Read())
+                        {
+                            long parsedId;
+                            long.TryParse(Convert.ToString(reader["ATTEMPT_ROW_ID"]), out parsedId);
+                            rows.Add(new TvResultPendingCommitRow
+                            {
+                                Sn = reader["SN"] == DBNull.Value ? null : Convert.ToString(reader["SN"]),
+                                WoCode = reader["WOCODE"] == DBNull.Value ? null : Convert.ToString(reader["WOCODE"]),
+                                TestMode = reader["TEST_MODE"] == DBNull.Value ? null : Convert.ToString(reader["TEST_MODE"]),
+                                AttemptRowId = parsedId,
+                                RegisteredAt = reader["REGISTERED_AT"] == DBNull.Value ? null : Convert.ToString(reader["REGISTERED_AT"]),
+                                StationLabel = reader["STATION_LABEL"] == DBNull.Value ? null : Convert.ToString(reader["STATION_LABEL"])
+                            });
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteErrorLog("[告警]GetTvResultPendingCommitRows失败", $"latestRowId={latestRowId}, 异常: {ex.Message}", SN, WOCODE);
+            }
+            return rows;
+        }
+
+        /// <summary>
+        /// 电测结果落库异常补独立记录行：确认某模式真测丢失后，补一行该模式的过程记录，
+        /// 带齐身份字段与 [TV_RESULT_LOST] 标记，电测字段全 NULL，判定三列直接写 NG2/TV_RESULT_LOST。
+        /// 幂等：同 SN、同标记、同 FAILURE_CODE 的本轮记录已存在时不重复插入，返回原行 ID。
+        /// </summary>
+        /// <param name="WOCODE">工单号。</param>
+        /// <param name="PARTNOID">料号。</param>
+        /// <param name="SN">产品序列号。</param>
+        /// <param name="testMode">丢失的电测模式（ACW / DCW），仅用于追溯日志。</param>
+        /// <param name="marker">TVInfo 归档标记。</param>
+        /// <param name="stationCode">工位代码；空则读取本轮扫码行。</param>
+        /// <param name="equipmentId">设备编号；空则读取本轮扫码行。</param>
+        /// <param name="roundStartRowId">本轮扫码行 ID，用于幂等范围。</param>
+        /// <returns>补写或已存在的行 ID；失败返回 0。</returns>
+        public static long InsertLostElectricalResultRow(string WOCODE, string PARTNOID, string SN,
+            string testMode, string marker, string stationCode, string equipmentId, long roundStartRowId,
+            int expectedLostRowCount = 1)
+        {
+            if (string.IsNullOrWhiteSpace(WOCODE) || string.IsNullOrWhiteSpace(SN)) return 0;
+            try
+            {
+                string cs = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
+                if (string.IsNullOrEmpty(cs)) return 0;
+                string escapedSn = EscapeSqlLiteral(SN);
+                using (var db = new SQLiteConnection(cs + ";Default Timeout=3"))
+                {
+                    db.Open();
+                    using (var cmd = db.CreateCommand())
+                    {
+                        // 幂等：本轮已有足量 [TV_RESULT_LOST] 补写行则直接复用，避免重复 CHECK1 重复补行
+                        cmd.CommandText = @"SELECT COUNT(*) FROM BusbarCompressionData
+                            WHERE SN=@sn AND TVInfo=@marker AND FAILURE_CODE=@code AND ID>=@roundStart";
+                        cmd.Parameters.AddWithValue("@sn", SN);
+                        cmd.Parameters.AddWithValue("@marker", marker);
+                        cmd.Parameters.AddWithValue("@code", "TV_RESULT_LOST");
+                        cmd.Parameters.AddWithValue("@roundStart", roundStartRowId > 0 ? roundStartRowId : 0);
+                        long existingCount = Convert.ToInt64(cmd.ExecuteScalar() ?? 0L, CultureInfo.InvariantCulture);
+                        if (existingCount >= Math.Max(1, expectedLostRowCount))
+                        {
+                            cmd.CommandText = @"SELECT MAX(ID) FROM BusbarCompressionData
+                                WHERE SN=@sn AND TVInfo=@marker AND FAILURE_CODE=@code AND ID>=@roundStart";
+                            object existing = cmd.ExecuteScalar();
+                            long existingId;
+                            if (existing != null && existing != DBNull.Value
+                                && long.TryParse(Convert.ToString(existing), out existingId) && existingId > 0)
+                                return existingId;
+                        }
+
+                        string rowStation = stationCode;
+                        string rowEquipment = equipmentId;
+                        cmd.CommandText = $"SELECT STATIONCODE, EQUIPMENTID, TAKEPHOTO1, RES, PRESSURE_MAX, PRESSURE_AVERAGE, PRESSURE_MIN, PRESSURE_RESULT "
+                            + $"FROM BusbarCompressionData WHERE ID=(SELECT MAX(ID) FROM BusbarCompressionData WHERE sn='{escapedSn}' AND {NonIrTvInfoCondition})";
+                        bool takePhoto1 = false;
+                        float? res = null;
+                        float? pMax = null, pAvg = null, pMin = null;
+                        bool? pResult = null;
+                        using (var reader = cmd.ExecuteReader())
+                        {
+                            if (reader.Read())
+                            {
+                                if (string.IsNullOrWhiteSpace(rowStation) && reader["STATIONCODE"] != DBNull.Value)
+                                    rowStation = Convert.ToString(reader["STATIONCODE"]);
+                                if (string.IsNullOrWhiteSpace(rowEquipment) && reader["EQUIPMENTID"] != DBNull.Value)
+                                    rowEquipment = Convert.ToString(reader["EQUIPMENTID"]);
+                                takePhoto1 = TryParseDbBool(reader["TAKEPHOTO1"]);
+                                res = ParseNullableFloat(reader["RES"]);
+                                pMax = ParseNullableFloat(reader["PRESSURE_MAX"]);
+                                pAvg = ParseNullableFloat(reader["PRESSURE_AVERAGE"]);
+                                pMin = ParseNullableFloat(reader["PRESSURE_MIN"]);
+                                pResult = ParseNullableBool(reader["PRESSURE_RESULT"]);
+                            }
+                        }
+
+                        cmd.Parameters.Clear();
+                        cmd.CommandText = @"INSERT INTO BusbarCompressionData
+                            (PARTNOID,WOCODE,SN,EQUIPMENTID,STATIONCODE,DATETIME,TAKEPHOTO1,RES,
+                             TVMAXVOLTAGE,DCW_STABLE_MAX_VOLTAGE,TVMAXCURRENT,TVMeterID,TVInfo,TVRESULT,TV_TERMINAL_CODE,
+                             PRESSURE_MAX,PRESSURE_AVERAGE,PRESSURE_MIN,PRESSURE_RESULT,FAILURE_CODE,RISK_LEVEL,FAILURE_NAME)
+                            VALUES(@part,@wo,@sn,@equip,@station,@stamp,@photo,@res,
+                             NULL,NULL,NULL,NULL,@marker,NULL,NULL,
+                             @pmax,@pavg,@pmin,@presult,@code,@risk,@name)";
+                        cmd.Parameters.AddWithValue("@part", PARTNOID ?? string.Empty);
+                        cmd.Parameters.AddWithValue("@wo", WOCODE);
+                        cmd.Parameters.AddWithValue("@sn", SN);
+                        cmd.Parameters.AddWithValue("@equip", rowEquipment ?? string.Empty);
+                        cmd.Parameters.AddWithValue("@station", rowStation ?? string.Empty);
+                        cmd.Parameters.AddWithValue("@stamp", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
+                        cmd.Parameters.AddWithValue("@photo", takePhoto1 ? 1 : 0);
+                        cmd.Parameters.AddWithValue("@res", (object)res ?? DBNull.Value);
+                        cmd.Parameters.AddWithValue("@marker", marker);
+                        cmd.Parameters.AddWithValue("@pmax", (object)pMax ?? DBNull.Value);
+                        cmd.Parameters.AddWithValue("@pavg", (object)pAvg ?? DBNull.Value);
+                        cmd.Parameters.AddWithValue("@pmin", (object)pMin ?? DBNull.Value);
+                        cmd.Parameters.AddWithValue("@presult", pResult.HasValue ? (object)(pResult.Value ? 1 : 0) : DBNull.Value);
+                        cmd.Parameters.AddWithValue("@code", "TV_RESULT_LOST");
+                        cmd.Parameters.AddWithValue("@risk", "NG2");
+                        cmd.Parameters.AddWithValue("@name", "电测结果落库异常");
+                        if (cmd.ExecuteNonQuery() != 1) return 0;
+                        long newId = Convert.ToInt64(cmd.Connection.LastInsertRowId, CultureInfo.InvariantCulture);
+                        WriteErrorLog("[告警]InsertLostElectricalResultRow-补写落库异常独立行",
+                            $"mode={testMode}, newRowId={newId}, roundStartRowId={roundStartRowId}, TVInfo={marker}", SN, WOCODE);
+                        return newId;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteErrorLog("[告警]InsertLostElectricalResultRow失败", $"mode={testMode}, 异常: {ex.Message}", SN, WOCODE);
+                return 0;
             }
         }
 

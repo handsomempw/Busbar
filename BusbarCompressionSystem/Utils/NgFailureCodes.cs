@@ -67,6 +67,13 @@ namespace BusbarCompressionSystem.Utils
         /// <summary>复测次数达上限 / 历史 NG2 锁定。</summary>
         public const string RetestLimit = "RETEST_LIMIT";
 
+        /// <summary>
+        /// 电测结果落库异常：仪器真测返回了结果，但结果没有落到本轮行（NG2 高风险，独立类别）。
+        /// 与 COMM_FAIL（已测但结果不可信）、RETEST_LIMIT（入口/绕站拦截）、NOTESTED（未测）区分。
+        /// 不加入 13 项固定统计口径的 PriorityOrder，仅作为独立落库失败码参与分级与锁定。
+        /// </summary>
+        public const string TvResultLost = "TV_RESULT_LOST";
+
         // ── 扩展码（不属于 13 项统计口径，不参与风险锁定）──
 
         /// <summary>点检 SN 配置重复等上位机侧配置错误。</summary>
@@ -107,6 +114,7 @@ namespace BusbarCompressionSystem.Utils
                 { TvHiLimit, "超上限" },
                 { CommFail, "通讯异常" },
                 { RetestLimit, "复测次数达上限" },
+                { TvResultLost, "电测结果落库异常" },
                 { ConfigError, "配置错误" }
             };
 
@@ -131,6 +139,7 @@ namespace BusbarCompressionSystem.Utils
                 { TvHiLimit, RiskLevel.High },
                 { CommFail, RiskLevel.High },
                 { RetestLimit, RiskLevel.High },
+                { TvResultLost, RiskLevel.High },                        // 真测过但结果落库异常：NG2 高风险锁定
                 { ConfigError, RiskLevel.None }                          // 配置错误不参与风险锁定（PRD 9.4）
             };
 
