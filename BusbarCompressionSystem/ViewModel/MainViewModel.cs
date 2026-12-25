@@ -229,6 +229,108 @@ namespace BusbarCompressionSystem.ViewModel
         public void ClearRetestScanNoticeCache()
         {
             _retestScanNoticeKeys.Clear();
+            _historicalNg2ScanNoticeKeys.Clear();
+        }
+
+        /// <summary>
+        /// 历史 NG2 上料拦截弹窗的去重键；按 SN 保留十分钟，避免同一只产品连续扫码刷屏。
+        /// 与测试次数拦截提示使用独立字典，两类原因互不干扰。
+        /// </summary>
+        private static readonly ConcurrentDictionary<string, DateTime> _historicalNg2ScanNoticeKeys =
+            new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// 标准线普通产品扫码的历史 NG2 只读预检，位于身份/工单/混批校验通过后、写 D800 与本地建账之前。
+        /// 仅命中本工单库主表 RISK_LEVEL='NG2' 时拦截；新工单首扫无库与库查询异常均按无历史 NG2 放行，
+        /// 且分别记录一行日志，不弹窗、不写数据库异常日志、不刷屏。
+        /// </summary>
+        /// <param name="sn">MES 解码后的产品 SN。</param>
+        /// <param name="wocode">已通过工单一致性校验的工单号。</param>
+        /// <param name="contextTag">扫码来源，用于日志区分自动与手动。</param>
+        /// <param name="error">命中历史 NG2 时的一行拦截原因（含 SN、工单与原因），由 ScanSN 统一打印一次。</param>
+        /// <returns>无历史 NG2 或库不可用时返回 true；命中历史 NG2 返回 false。</returns>
+        private bool TryPassHistoricalNg2AtScan(string sn, string wocode, string contextTag, out string error)
+        {
+            error = string.Empty;
+            string normalizedSn = (sn ?? string.Empty).Trim();
+            string normalizedWo = (wocode ?? string.Empty).Trim();
+            string reason;
+            sqlite.HistoricalNg2LookupState state = sqlite.QueryHistoricalNg2ReadOnly(normalizedWo, normalizedSn, out reason);
+            switch (state)
+            {
+                case sqlite.HistoricalNg2LookupState.Ng2Locked:
+                    ShowHistoricalNg2ScanNotice(normalizedSn);
+                    error = $"历史NG2锁定，禁止进站，请取走产品！SN={normalizedSn}, 工单={normalizedWo}，原因=本工单库主表存在历史NG2记录；未写PLC产品码、未建本地账、未计数、未上传MES、未报工";
+                    return false;
+                case sqlite.HistoricalNg2LookupState.DatabaseMissing:
+                    writeLog($"[{contextTag}] SN={normalizedSn}, 工单={normalizedWo}, 新工单首扫，工单库未建，按无历史NG2放行", false);
+                    return true;
+                case sqlite.HistoricalNg2LookupState.QueryError:
+                    writeLog($"[{contextTag}] SN={normalizedSn}, 工单={normalizedWo}, 工单库查询异常，原因={reason}，按无历史NG2放行（不拦正常生产）", true);
+                    return true;
+                default:
+                    return true;
+            }
+        }
+
+        /// <summary>
+        /// 取本行模式对应的 MES 电流上下限可空快照（mA）。
+        /// 仅当本批 MES 参数成功解析且快照工单与本轮工单一致时返回值；未下发或跨工单时返回 NULL，绝不写 0 或参数对象默认值。
+        /// </summary>
+        private void GetMesCurrentLimitSnapshot(string testType, string wocode, out float? high, out float? low)
+        {
+            high = null;
+            low = null;
+            var model = DataModel.Processmodel;
+            if (model == null || string.IsNullOrWhiteSpace(model.MesCurrentLimitWoCode)) return;
+            if (!string.Equals(model.MesCurrentLimitWoCode.Trim(), (wocode ?? string.Empty).Trim(), StringComparison.OrdinalIgnoreCase)) return;
+            if (string.Equals(testType, "ACW", StringComparison.OrdinalIgnoreCase))
+            {
+                high = model.AcwCurrentHighLimit;
+                low = model.AcwCurrentLowLimit;
+            }
+            else if (string.Equals(testType, "DCW", StringComparison.OrdinalIgnoreCase))
+            {
+                high = model.DcwCurrentHighLimit;
+                low = model.DcwCurrentLowLimit;
+            }
+        }
+
+        /// <summary>
+        /// 弹出「历史NG2锁定，禁止进站，请取走产品」非模态提示：约 5 秒自动消失、按 SN 去重、不阻塞 PLC/扫码线程。
+        /// 任何异常均被吞掉，不影响生产流程。
+        /// </summary>
+        private void ShowHistoricalNg2ScanNotice(string sn)
+        {
+            string key = (sn ?? string.Empty).Trim();
+            if (key.Length == 0) return;
+            DateTime nowUtc = DateTime.UtcNow;
+            foreach (string oldKey in _historicalNg2ScanNoticeKeys.Keys.ToArray())
+            {
+                DateTime marked;
+                if (_historicalNg2ScanNoticeKeys.TryGetValue(oldKey, out marked)
+                    && (nowUtc - marked).TotalMinutes > 10)
+                {
+                    DateTime ignored;
+                    _historicalNg2ScanNoticeKeys.TryRemove(oldKey, out ignored);
+                }
+            }
+            if (!_historicalNg2ScanNoticeKeys.TryAdd(key, nowUtc)) return;
+
+            try
+            {
+                var dispatcher = App.Current?.Dispatcher;
+                if (dispatcher == null || dispatcher.HasShutdownStarted) return;
+                dispatcher.BeginInvoke(new Action(() =>
+                {
+                    try
+                    {
+                        NoticeBox.Show("历史NG2锁定，禁止进站，请取走产品", "历史NG2拦截", MessageBoxIcon.Warning, true, 5000);
+                    }
+                    catch { }
+                }));
+            }
+            catch { }
         }
 
         /// <summary>
@@ -957,6 +1059,12 @@ namespace BusbarCompressionSystem.ViewModel
                     {
                         return retestScanError;
                     }
+
+                    string historicalNg2Error;
+                    if (!TryPassHistoricalNg2AtScan(sn, wocode, contextTag, out historicalNg2Error))
+                    {
+                        return historicalNg2Error;
+                    }
                 }
 
                 // 写入PLC和数据库
@@ -1373,7 +1481,7 @@ namespace BusbarCompressionSystem.ViewModel
             string normSn = (sn ?? string.Empty).Trim();
             if (meter == null)
             {
-                return new global::AT9620.Result { Error = "仪器实例为空" };
+                return new global::AT9620.Result { Error = "仪器实例为空", StartNotExecuted = true };
             }
 
             if (string.IsNullOrWhiteSpace(normSn))
@@ -2493,12 +2601,15 @@ namespace BusbarCompressionSystem.ViewModel
 
             // 获取翻译后的状态并添加测试模式前缀
             bool isACW = testType == "ACW";
-            var localizedTvInfo1 = TvArchive.BuildTvInfo(r, isACW, !IsDualYElectricalTestModeActive());
+            var localizedTvInfo1 = TvArchive.BuildTvInfo(r, isACW, !IsDualYElectricalTestModeActive(),
+                applyTestTimeoutCategory: !IsInspectionSn(DataModel.Processmodel.TVTestTestModel1.Productinfo?.SN));
             DataModel.Processmodel.TVTestTestModel1.TVInfo = localizedTvInfo1;
 
             string wocode = DataModel.Processmodel.TVTestTestModel1.Productinfo.WOCODE;
             string partnoid = DataModel.Processmodel.TVTestTestModel1.Productinfo.PartNOID;
             string sn = DataModel.Processmodel.TVTestTestModel1.Productinfo.SN;
+            float? currentHighLimit, currentLowLimit;
+            GetMesCurrentLimitSnapshot(testType, IsInspectionSn(sn) ? null : wocode, out currentHighLimit, out currentLowLimit);
 
             bool updateTvResult;
             if (IsDualYElectricalTestModeActive())
@@ -2530,7 +2641,8 @@ namespace BusbarCompressionSystem.ViewModel
                             DataModel.Processmodel.TVTestTestModel1.TVMaxCurrent,
                             localizedTvInfo1,
                             DataModel.Settingmodel.SETTING_DATA.TVMeterID1,
-                            r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus);
+                            r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus,
+                            dcStableMaxCurrent: r.DCStableMaxCurrent, currentHighLimit: currentHighLimit, currentLowLimit: currentLowLimit);
                         writeLog($"[耐压1-{testType}] 双测模式第二次测试，插入新记录");
                         return inserted;
                     }
@@ -2543,8 +2655,9 @@ namespace BusbarCompressionSystem.ViewModel
                         DataModel.Settingmodel.SETTING_DATA.TVMeterID1,
                         r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus,
                         stationCode: DataModel.Settingmodel.SETTING_DATA.StationCode,
-                        equipmentId: DataModel.Settingmodel.SETTING_DATA.MachineID);
-                }, skipPendingRegistration: r.PreStartReadbackFailed);
+                        equipmentId: DataModel.Settingmodel.SETTING_DATA.MachineID,
+                        dcStableMaxCurrent: r.DCStableMaxCurrent, currentHighLimit: currentHighLimit, currentLowLimit: currentLowLimit);
+                }, skipPendingRegistration: r.PreStartReadbackFailed || r.StartNotExecuted);
 
                 updatetv(sn, res,
                     DataModel.Processmodel.TVTestTestModel1.TVMaxVoltage,
@@ -2687,7 +2800,8 @@ namespace BusbarCompressionSystem.ViewModel
                 return;
             }
 
-            var localizedTvInfo1 = TvArchive.BuildTvInfo(r, DataModel.Processmodel.CurrentTV1TestModeDisplay == "ACW", !IsDualYElectricalTestModeActive());
+            var localizedTvInfo1 = TvArchive.BuildTvInfo(r, DataModel.Processmodel.CurrentTV1TestModeDisplay == "ACW", !IsDualYElectricalTestModeActive(),
+                applyTestTimeoutCategory: !IsInspectionSn(DataModel.Processmodel.TVTestTestModel1.Productinfo?.SN));
             DataModel.Processmodel.TVTestTestModel1.TVInfo = localizedTvInfo1;
 
             string tv1ProcessMode = DataModel.Processmodel.CurrentTV1TestModeDisplay;
@@ -2707,7 +2821,7 @@ namespace BusbarCompressionSystem.ViewModel
                     , r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus,
                     stationCode: DataModel.Settingmodel.SETTING_DATA.StationCode,
                     equipmentId: DataModel.Settingmodel.SETTING_DATA.MachineID),
-                skipPendingRegistration: r.PreStartReadbackFailed);
+                skipPendingRegistration: r.PreStartReadbackFailed || r.StartNotExecuted);
             if (!updateTvResult)
             {
                 writeLog($"[耐压1] ⚠ UpdateTV更新失败! SN={DataModel.Processmodel.TVTestTestModel1.Productinfo.SN}, RES={res}", true);
@@ -2914,12 +3028,15 @@ namespace BusbarCompressionSystem.ViewModel
 
             // 获取翻译后的状态并添加测试模式前缀
             bool isACW = testType == "ACW";
-            var localizedTvInfo2 = TvArchive.BuildTvInfo(r, isACW, !IsDualYElectricalTestModeActive());
+            var localizedTvInfo2 = TvArchive.BuildTvInfo(r, isACW, !IsDualYElectricalTestModeActive(),
+                applyTestTimeoutCategory: !IsInspectionSn(DataModel.Processmodel.TVTestTestModel2.Productinfo?.SN));
             DataModel.Processmodel.TVTestTestModel2.TVInfo = localizedTvInfo2;
 
             string wocode = DataModel.Processmodel.TVTestTestModel2.Productinfo.WOCODE;
             string partnoid = DataModel.Processmodel.TVTestTestModel2.Productinfo.PartNOID;
             string sn = DataModel.Processmodel.TVTestTestModel2.Productinfo.SN;
+            float? currentHighLimit, currentLowLimit;
+            GetMesCurrentLimitSnapshot(testType, IsInspectionSn(sn) ? null : wocode, out currentHighLimit, out currentLowLimit);
 
             bool updateTvResult;
             if (IsDualYElectricalTestModeActive())
@@ -2951,7 +3068,8 @@ namespace BusbarCompressionSystem.ViewModel
                             DataModel.Processmodel.TVTestTestModel2.TVMaxCurrent,
                             localizedTvInfo2,
                             DataModel.Settingmodel.SETTING_DATA.TVMeterID2,
-                            r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus);
+                            r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus,
+                            dcStableMaxCurrent: r.DCStableMaxCurrent, currentHighLimit: currentHighLimit, currentLowLimit: currentLowLimit);
                         writeLog($"[耐压2-{testType}] 双测模式第二次测试，插入新记录");
                         return inserted;
                     }
@@ -2964,8 +3082,9 @@ namespace BusbarCompressionSystem.ViewModel
                         DataModel.Settingmodel.SETTING_DATA.TVMeterID2,
                         r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus,
                         stationCode: DataModel.Settingmodel.SETTING_DATA.StationCode,
-                        equipmentId: DataModel.Settingmodel.SETTING_DATA.MachineID);
-                }, skipPendingRegistration: r.PreStartReadbackFailed);
+                        equipmentId: DataModel.Settingmodel.SETTING_DATA.MachineID,
+                        dcStableMaxCurrent: r.DCStableMaxCurrent, currentHighLimit: currentHighLimit, currentLowLimit: currentLowLimit);
+                }, skipPendingRegistration: r.PreStartReadbackFailed || r.StartNotExecuted);
 
                 updatetv(sn, res,
                     DataModel.Processmodel.TVTestTestModel2.TVMaxVoltage,
@@ -3045,7 +3164,8 @@ namespace BusbarCompressionSystem.ViewModel
                 return;
             }
 
-            var localizedTvInfo2 = TvArchive.BuildTvInfo(r, DataModel.Processmodel.CurrentTV2TestModeDisplay == "ACW", !IsDualYElectricalTestModeActive());
+            var localizedTvInfo2 = TvArchive.BuildTvInfo(r, DataModel.Processmodel.CurrentTV2TestModeDisplay == "ACW", !IsDualYElectricalTestModeActive(),
+                applyTestTimeoutCategory: !IsInspectionSn(DataModel.Processmodel.TVTestTestModel2.Productinfo?.SN));
             DataModel.Processmodel.TVTestTestModel2.TVInfo = localizedTvInfo2;
 
             string tv2ProcessMode = DataModel.Processmodel.CurrentTV2TestModeDisplay;
@@ -3065,7 +3185,7 @@ namespace BusbarCompressionSystem.ViewModel
                     , r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus,
                     stationCode: DataModel.Settingmodel.SETTING_DATA.StationCode,
                     equipmentId: DataModel.Settingmodel.SETTING_DATA.MachineID),
-                skipPendingRegistration: r.PreStartReadbackFailed);
+                skipPendingRegistration: r.PreStartReadbackFailed || r.StartNotExecuted);
             if (!updateTvResult)
             {
                 writeLog($"[耐压2] ⚠ UpdateTV更新失败! SN={DataModel.Processmodel.TVTestTestModel2.Productinfo.SN}, RES={res}", true);
@@ -3253,12 +3373,15 @@ namespace BusbarCompressionSystem.ViewModel
             }
 
             bool isACW = testType == "ACW";
-            var localizedTvInfo3 = TvArchive.BuildTvInfo(r, isACW, !IsDualYElectricalTestModeActive());
+            var localizedTvInfo3 = TvArchive.BuildTvInfo(r, isACW, !IsDualYElectricalTestModeActive(),
+                applyTestTimeoutCategory: !IsInspectionSn(DataModel.Processmodel.TVTestTestModel3.Productinfo?.SN));
             DataModel.Processmodel.TVTestTestModel3.TVInfo = localizedTvInfo3;
 
             string wocode = DataModel.Processmodel.TVTestTestModel3.Productinfo.WOCODE;
             string partnoid = DataModel.Processmodel.TVTestTestModel3.Productinfo.PartNOID;
             string sn = DataModel.Processmodel.TVTestTestModel3.Productinfo.SN;
+            float? currentHighLimit, currentLowLimit;
+            GetMesCurrentLimitSnapshot(testType, IsInspectionSn(sn) ? null : wocode, out currentHighLimit, out currentLowLimit);
 
             // 仪器真测返回结果后，落库全程受「已测待落库」守卫保护；双测第二项仍插入独立行。
             bool updateTvResult = PersistTvResultWithPendingGuard($"耐压3-{testType}", testType, wocode, partnoid, sn, () =>
@@ -3275,7 +3398,8 @@ namespace BusbarCompressionSystem.ViewModel
                         DataModel.Processmodel.TVTestTestModel3.TVMaxCurrent,
                         localizedTvInfo3,
                         DataModel.Settingmodel.SETTING_DATA.TVMeterID3,
-                        r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus);
+                        r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus,
+                        dcStableMaxCurrent: r.DCStableMaxCurrent, currentHighLimit: currentHighLimit, currentLowLimit: currentLowLimit);
                     writeLog($"[耐压3-{testType}] 双测模式第二次测试，插入新记录");
                     return inserted;
                 }
@@ -3288,8 +3412,9 @@ namespace BusbarCompressionSystem.ViewModel
                     DataModel.Settingmodel.SETTING_DATA.TVMeterID3,
                     r.DCStableMaxVoltage, terminalStatus: r.TerminalStatus,
                     stationCode: DataModel.Settingmodel.SETTING_DATA.StationCode,
-                    equipmentId: DataModel.Settingmodel.SETTING_DATA.MachineID);
-            }, skipPendingRegistration: r.PreStartReadbackFailed);
+                    equipmentId: DataModel.Settingmodel.SETTING_DATA.MachineID,
+                    dcStableMaxCurrent: r.DCStableMaxCurrent, currentHighLimit: currentHighLimit, currentLowLimit: currentLowLimit);
+            }, skipPendingRegistration: r.PreStartReadbackFailed || r.StartNotExecuted);
 
             if (!updateTvResult)
             {

@@ -1323,6 +1323,48 @@ namespace MES_ORACLE_DATABASE
         }
 
         /// <summary>
+        /// 标准线电测过程行写入 MES：在既有 19 列基础上增加保压电流原始值与本行模式电流上下限三列。
+        /// 旧 <see cref="SaveBusBarData"/> 保持原 19 列不变，双Y/点检/调试调用方与旧程序继续正常工作；
+        /// 云端按交付清单先加可空列后部署本方法，未下发/不适用字段写 SQL NULL。
+        /// </summary>
+        /// <param name="DCW_STABLE_MAX_CURRENT">DCW 保压电流原始采样值，不换算；非 DCW 或无有效采样时空。</param>
+        /// <param name="TV_CURRENT_HIGH_LIMIT">本行模式对应的 MES 设定电流上限，mA；未下发时空。</param>
+        /// <param name="TV_CURRENT_LOW_LIMIT">本行模式对应的 MES 设定电流下限，mA；未下发时空。</param>
+        /// <returns>MES 插入成功时返回 true。</returns>
+        public static bool SaveStandardBusBarData(string STATIONCODE, string EQUIPMENTID, string PARTNOID, string WOCODE, string SN,
+           bool TAKEPHOTO1, float RES, float TVMAXVOLTAGE, float? DCW_STABLE_MAX_VOLTAGE, float TVMAXCURRENT, string TVMETERID, string TVINFO, bool TVRESULT,
+           UInt32 PRESSURE_MAX, UInt32 PRESSURE_AVERAGE, UInt32 PRESSURE_MIN, bool PRESSURE_RESULT,
+           bool TAKEPHOTO2, string RESULT,
+           float? DCW_STABLE_MAX_CURRENT, float? TV_CURRENT_HIGH_LIMIT, float? TV_CURRENT_LOW_LIMIT)
+        {
+            try
+            {
+                string sql = "INSERT INTO SCADA_MES.\"BusbarCompressionData\" (STATIONCODE, EQUIPMENTID, PARTNOID, WOCODE, SN, TAKEPHOTO1, RES, TVMAXVOLTAGE, DCW_STABLE_MAX_VOLTAGE, DCW_STABLE_MAX_CURRENT, TV_CURRENT_HIGH_LIMIT, TV_CURRENT_LOW_LIMIT, TVMAXCURRENT, TVMETERID, TVINFO, TVRESULT, PRESSURE_MAX, PRESSURE_AVERAGE, PRESSURE_MIN, PRESSURE_RESULT, TAKEPHOTO2, RESULT) VALUES " +
+                    $"({SqlNullableText(STATIONCODE)}, {SqlNullableText(EQUIPMENTID)}, {SqlNullableText(PARTNOID)}, {SqlNullableText(WOCODE)}, {SqlNullableText(SN)}, " +
+                    $"{(TAKEPHOTO1 ? 1 : 0)}, {FormatNullableFloat(RES)}, {FormatNullableFloat(TVMAXVOLTAGE)}, {FormatNullableFloat(DCW_STABLE_MAX_VOLTAGE)}, " +
+                    $"{FormatNullableFloat(DCW_STABLE_MAX_CURRENT)}, {FormatNullableFloat(TV_CURRENT_HIGH_LIMIT)}, {FormatNullableFloat(TV_CURRENT_LOW_LIMIT)}, " +
+                    $"{FormatNullableFloat(TVMAXCURRENT)}, {SqlNullableText(TVMETERID)}, {SqlNullableText(TVINFO)}, {(TVRESULT ? 1 : 0)}, " +
+                    $"{PRESSURE_MAX}, {PRESSURE_AVERAGE}, {PRESSURE_MIN}, {(PRESSURE_RESULT ? 1 : 0)}, {(TAKEPHOTO2 ? 1 : 0)}, {SqlNullableText(RESULT)})";
+
+                bool result = excutesql_mes(sql);
+                if (result)
+                {
+                    WriteError($"母排数据保存成功: SN={SN}, 工位={STATIONCODE}, 结果={RESULT}", "SaveStandardBusBarData");
+                }
+                else
+                {
+                    WriteError($"母排数据保存失败: SN={SN}, 工位={STATIONCODE}, 结果={RESULT}, SQL={sql}", "SaveStandardBusBarData");
+                }
+                return result;
+            }
+            catch (Exception ex)
+            {
+                WriteError($"母排数据保存异常: SN={SN}, 工位={STATIONCODE}, 结果={RESULT}, 异常={ex.Message}", "SaveStandardBusBarData");
+                return false;
+            }
+        }
+
+        /// <summary>
         /// 保存可空母排过程行到 MES，供本轮无电测的 A/B 类归档使用。
         /// 与 <see cref="SaveBusBarData"/> 写入同一张表、同一组 19 列；电测字段及未实测的阻值/压力可写 SQL NULL，
         /// 所有文本字面量统一转义，既不会把本地 NULL 上传成 0，也不会因单引号破坏插入语句。

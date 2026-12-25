@@ -98,6 +98,7 @@ namespace BusbarCompressionSystem
 
                 // 下发开始即清零，消除“新批号 + 上一批上限”的时序窗口；任何提前失败都保持 0。
                 vml.Main.DataModel.Processmodel.RetestEntryLimit = 0;
+                vml.Main.DataModel.Processmodel.ClearMesCurrentLimitSnapshot();
                 vml.Main.ClearRetestScanNoticeCache();
 
                 if (string.IsNullOrWhiteSpace(batchNo))
@@ -382,6 +383,10 @@ namespace BusbarCompressionSystem
                         vml.Main.DataModel.Processmodel.ACWParameter.High = Convert.ToSingle(r6.First().TargetValue);
                         vml.Main.DataModel.Processmodel.ACWParameter.Low = Convert.ToSingle(r7.First().TargetValue);
                         vml.Main.DataModel.Processmodel.ACWParameter.Freq = Convert.ToSingle(r8.First().TargetValue);
+                        // MES 解析成功的电流上下限快照（mA，取 targetValue，不是 maxSpec/minSpec）。
+                        vml.Main.DataModel.Processmodel.MesCurrentLimitWoCode = batchNo;
+                        vml.Main.DataModel.Processmodel.AcwCurrentHighLimit = vml.Main.DataModel.Processmodel.ACWParameter.High;
+                        vml.Main.DataModel.Processmodel.AcwCurrentLowLimit = vml.Main.DataModel.Processmodel.ACWParameter.Low;
                         vml.Main.DataModel.Processmodel.ACWParameter.Arc = 0; // 使用默认值
                     }
                 
@@ -396,6 +401,9 @@ namespace BusbarCompressionSystem
                         vml.Main.DataModel.Processmodel.DCWParameter.High = Convert.ToSingle(dcw5.First().TargetValue);
                         vml.Main.DataModel.Processmodel.DCWParameter.Low = Convert.ToSingle(dcw6.First().TargetValue);
                         vml.Main.DataModel.Processmodel.DCWParameter.Freq = 0; // DCW不需要频率
+                        vml.Main.DataModel.Processmodel.MesCurrentLimitWoCode = batchNo;
+                        vml.Main.DataModel.Processmodel.DcwCurrentHighLimit = vml.Main.DataModel.Processmodel.DCWParameter.High;
+                        vml.Main.DataModel.Processmodel.DcwCurrentLowLimit = vml.Main.DataModel.Processmodel.DCWParameter.Low;
                         vml.Main.DataModel.Processmodel.DCWParameter.Arc = 0; // MES未提供，使用默认值
                     }
 

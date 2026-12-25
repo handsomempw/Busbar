@@ -185,7 +185,9 @@ namespace BusbarCompressionSystem.Utils
             }
             else if (!string.IsNullOrEmpty(input.TvFailureCode)
                      && (((input.HasTerminalStatus || input.TvMaxVoltage > 0) && !input.TvResult)
-                         || IsParameterFailureCode(input.TvFailureCode)))
+                         || IsParameterFailureCode(input.TvFailureCode)
+                         || IsTestTimeoutCode(input.TvFailureCode)
+                         || string.Equals(input.TvFailureCode, NgFailureCodes.NoPressureConnectFail, StringComparison.OrdinalIgnoreCase)))
             {
                 codes.Add(input.TvFailureCode);
             }
@@ -362,6 +364,18 @@ namespace BusbarCompressionSystem.Utils
             string code = failureCode.Trim();
             return string.Equals(code, NgFailureCodes.ParamDownloadFail, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(code, NgFailureCodes.ParamReadbackFail, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// 是否为 ACW/DCW 测试超时码。超时可能发生在 Ramp Up 早期、峰值电压仍为 0，
+        /// 与参数类失败一样不能沿用“有有效电压才算耐压不良”的门槛，否则会掉进 TV_CHECK/CHECK_DATA 兜底桶。
+        /// </summary>
+        private static bool IsTestTimeoutCode(string failureCode)
+        {
+            if (string.IsNullOrWhiteSpace(failureCode)) return false;
+            string code = failureCode.Trim();
+            return string.Equals(code, NgFailureCodes.TvAcwTimeout, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(code, NgFailureCodes.TvDcwTimeout, StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>在优先级表中查下标；用于电测多项异常的同级比较。</summary>

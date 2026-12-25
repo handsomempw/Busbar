@@ -171,7 +171,7 @@ internal static class NgClassifierSmoke
         Expect(NgFailureClassifier.Classify(mixed), "CUSTOM", RiskLevel.High, "D8-复判");
         // TC-20 码表每项都必须有风险等级，覆盖五值分流
         IList<string> all = NgFailureCodes.GetAll();
-        Require(all.Count == 18 && all.Contains("CHECK_FAILED"), "TC-20 含工单核验异常的码表应为 18 项，实际=" + all.Count);
+        Require(all.Count == 21 && all.Contains("CHECK_FAILED"), "TC-20 含工单核验异常、ACW/DCW 测试超时与未加压连接失败码的码表应为 21 项，实际=" + all.Count);
         foreach (string code in all)
         {
             RiskLevel risk;
@@ -265,13 +265,86 @@ internal static class NgClassifierSmoke
         _passed++;
     }
 
+    /// <summary>TC-26 ACW/DCW 测试超时新码：零电压仍进候选、NG2 不变、真通信异常仍 COMM_FAIL。</summary>
+    private static void TestTimeoutClassification()
+    {
+        foreach (var pair in new[] {
+            new { TvInfo = "[ACW]" + TvStatusTranslator.TestTimeoutStatus, Code = NgFailureCodes.TvAcwTimeout },
+            new { TvInfo = "[DCW]" + TvStatusTranslator.TestTimeoutStatus, Code = NgFailureCodes.TvDcwTimeout } })
+        {
+            string code = pair.Code;
+            var input = new NgJudgementInput
+            {
+                TakePhoto1 = true,
+                TvInfo = pair.TvInfo,
+                TvMaxVoltage = 0,
+                TvResult = false,
+                HasTerminalStatus = false
+            };
+            TvStatusTranslator.ApplyTerminalEvidence(ref input, null);
+            Require(!input.TvCommunicationFailure, "TC-26 " + code + " 不应归通信异常");
+            Require(input.TvFailureCode == code, "TC-26 " + code + " 应保留本轮超时码");
+            NgJudgement result = NgFailureClassifier.Classify(input);
+            Expect(result, code, RiskLevel.High, "TC-26 " + code + " 零电压超时");
+            Require(result.MesErrorDesc.StartsWith("NG2|" + code + "|", StringComparison.Ordinal),
+                "TC-26 " + code + " 报工文案应含具体超时码，实际=" + result.MesErrorDesc);
+            Require(result.ProtocolString == "NG2", "TC-26 " + code + " 等级保持 NG2");
+        }
+        var comm = new NgJudgementInput
+        {
+            TakePhoto1 = true,
+            TvInfo = "[ACW]通信异常",
+            TvMaxVoltage = 0,
+            TvResult = false
+        };
+        TvStatusTranslator.ApplyTerminalEvidence(ref comm, null);
+        Expect(NgFailureClassifier.Classify(comm), NgFailureCodes.CommFail, RiskLevel.High, "TC-26 真通信异常仍 COMM_FAIL");
+        _passed++;
+    }
+
+    /// <summary>TC-27 Start() 入口连接失败（未加压）归 NG3 新码；参数回读失败原 NG3 码不变。</summary>
+    private static void TestNoPressureConnectFailure()
+    {
+        foreach (string mode in new[] { "[ACW]", "[DCW]" })
+        {
+            var input = new NgJudgementInput
+            {
+                TakePhoto1 = true,
+                TvInfo = mode + TvStatusTranslator.NoPressureConnectFailureStatus,
+                TvMaxVoltage = 0,
+                TvResult = false
+            };
+            TvStatusTranslator.ApplyTerminalEvidence(ref input, null);
+            Require(!input.TvCommunicationFailure, "TC-27 未加压连接失败不应归通信异常");
+            Require(input.TvFailureCode == NgFailureCodes.NoPressureConnectFail, "TC-27 应保留未加压连接失败码");
+            NgJudgement result = NgFailureClassifier.Classify(input);
+            Expect(result, NgFailureCodes.NoPressureConnectFail, RiskLevel.Low, "TC-27 " + mode + " 未加压连接失败");
+            Require(result.ProtocolString == "NG3", "TC-27 未加压连接失败回包 must be NG3");
+            Require(result.MesErrorDesc == "NG3|TV_NO_PRESSURE_CONNECT_FAIL|未加压可复测-仪器连接失败",
+                "TC-27 本地/MES/报工文案不一致，实际=" + result.MesErrorDesc);
+        }
+        var readback = new NgJudgementInput
+        {
+            TakePhoto1 = true,
+            TvInfo = "[ACW]" + TvStatusTranslator.ParameterReadbackFailureStatus,
+            TvMaxVoltage = 0,
+            TvResult = false
+        };
+        TvStatusTranslator.ApplyTerminalEvidence(ref readback, null);
+        Expect(NgFailureClassifier.Classify(readback), NgFailureCodes.ParamReadbackFail, RiskLevel.Low,
+            "TC-27 参数回读失败原 NG3 码不变");
+        _passed++;
+    }
+
     private static int Main(string[] args)
     {
         try
         {
             TestClassify();
             TestTables();
-            Console.WriteLine("PASS: NG classifier smoke " + _passed + " assertions (TC-01~TC-25)");
+            TestTimeoutClassification();
+            TestNoPressureConnectFailure();
+            Console.WriteLine("PASS: NG classifier smoke " + _passed + " assertions (TC-01~TC-27)");
             return 0;
         }
         catch (Exception ex)

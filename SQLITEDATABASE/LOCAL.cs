@@ -39,6 +39,12 @@ namespace SQLITEDATABASE
             public float TVMaxVoltage { get; set; }
             /// <summary>DCW 保压两秒后的最大采样电压，单位 V；历史记录和无有效采样时为空。</summary>
             public float? DCStableMaxVoltage { get; set; }
+            /// <summary>DCW 保压两秒后的最大采样电流原始值（未换算，单位按仪器报文口径待确认）；历史记录和无有效采样时为空。</summary>
+            public float? DCStableMaxCurrent { get; set; }
+            /// <summary>本行测试模式对应的 MES 设定电流上限，单位 mA；未下发或非 ACW/DCW 行为空。</summary>
+            public float? CurrentHighLimit { get; set; }
+            /// <summary>本行测试模式对应的 MES 设定电流下限，单位 mA；未下发或非 ACW/DCW 行为空。</summary>
+            public float? CurrentLowLimit { get; set; }
             public float TVMaxCurrent { get; set; }
             public string TVMeterID { get; set; }
             public string TVInfo { get; set; }
@@ -69,6 +75,9 @@ namespace SQLITEDATABASE
             public float? Res { get; set; }
             public float? TVMaxVoltage { get; set; }
             public float? DCStableMaxVoltage { get; set; }
+            public float? DCStableMaxCurrent { get; set; }
+            public float? CurrentHighLimit { get; set; }
+            public float? CurrentLowLimit { get; set; }
             public float? TVMaxCurrent { get; set; }
             public string TVMeterID { get; set; }
             public string TVInfo { get; set; }
@@ -503,6 +512,76 @@ namespace SQLITEDATABASE
         /// <summary>命中首条高风险记录即停止读取，同一工单内所有测试环节共享隔离状态。</summary>
         private const string RiskLookupSql = "SELECT 1 FROM BusbarCompressionData WHERE SN=@sn AND RISK_LEVEL='NG2' LIMIT 1";
 
+        /// <summary>扫码阶段只读查询本工单历史 NG2 的四种结果。</summary>
+        public enum HistoricalNg2LookupState
+        {
+            /// <summary>工单库文件不存在：新工单首扫常态，按无历史 NG2 放行。</summary>
+            DatabaseMissing = 0,
+            /// <summary>库存在且查询正常完成，未发现历史 NG2。</summary>
+            NoHistory = 1,
+            /// <summary>库存在且主表命中 RISK_LEVEL='NG2'。</summary>
+            Ng2Locked = 2,
+            /// <summary>库存在但打开或查询异常（损坏/缺表/缺列/锁超时等），不拦正常生产，日志单独记录原因。</summary>
+            QueryError = 3
+        }
+
+        /// <summary>
+        /// 扫码阶段专用的历史 NG2 只读查询。
+        /// 与 <see cref="CheckAndCountEntry"/>（会计数）和 <see cref="HasRiskLevelNg2"/>（会经 CheckDataBase 建空库/迁移）严格隔离：
+        /// 不建目录、不复制模板、不调用 PrepareWorkOrderDatabase / EnsureSchemaColumns、不写任何表、不计数。
+        /// </summary>
+        /// <param name="WOCODE">已通过 MES 工单一致性校验的工单号，用于定位 数据库\{WOCODE}.db。</param>
+        /// <param name="SN">MES 解码后的产品 SN。</param>
+        /// <param name="errorReason">查询异常时的简短原因；其它状态为空。</param>
+        /// <returns>只读查询状态，见 <see cref="HistoricalNg2LookupState"/>。</returns>
+        public static HistoricalNg2LookupState QueryHistoricalNg2ReadOnly(string WOCODE, string SN, out string errorReason)
+        {
+            errorReason = string.Empty;
+            string wo = (WOCODE ?? string.Empty).Trim();
+            string sn = (SN ?? string.Empty).Trim();
+            if (wo.Length == 0 || sn.Length == 0)
+            {
+                errorReason = "工单号或SN为空";
+                return HistoricalNg2LookupState.QueryError;
+            }
+            if (wo.IndexOfAny(new char[] { '\\', '/', ':', '*', '?', '"', '<', '>', '|' }) >= 0
+                || wo.Contains(".."))
+            {
+                errorReason = "工单号含非法路径字符";
+                return HistoricalNg2LookupState.QueryError;
+            }
+
+            string dbPath = Path.Combine(Environment.CurrentDirectory, "数据库", wo + ".db");
+            if (!File.Exists(dbPath))
+            {
+                return HistoricalNg2LookupState.DatabaseMissing;
+            }
+
+            try
+            {
+                // Read Only=True + FailIfMissing=True 从连接层禁止写，也不会因并发移走文件而新建空库。
+                // Pooling=false 避免旧只读句柄被复用给同路径被替换后的库文件。
+                string cs = $"Data Source={dbPath};Read Only=True;FailIfMissing=True;Pooling=false;Default Timeout=3";
+                using (var db = new SQLiteConnection(cs))
+                {
+                    db.Open();
+                    using (var cmd = db.CreateCommand())
+                    {
+                        cmd.CommandText = RiskLookupSql;
+                        cmd.Parameters.AddWithValue("@sn", sn);
+                        return cmd.ExecuteScalar() != null
+                            ? HistoricalNg2LookupState.Ng2Locked
+                            : HistoricalNg2LookupState.NoHistory;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                errorReason = ex.Message.Replace("\r", " ").Replace("\n", " ").Trim();
+                return HistoricalNg2LookupState.QueryError;
+            }
+        }
+
         /// <summary>
         /// 更新产品的第一次拍照留底结果
         /// 业务逻辑：在拍照留底工位完成后，记录三个相机的拍照是否全部成功
@@ -587,9 +666,18 @@ namespace SQLITEDATABASE
         /// 构造耐压字段更新片段，统一处理小数点格式和字符串单引号。
         /// 该片段只用于本地 SQLite 电测结果写入，避免中文系统小数逗号或仪表文本中的单引号破坏 SQL。
         /// </summary>
-        private static string BuildTvUpdateSet(float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID, float? dcStableMaxVoltage, string terminalStatus)
+        private static string BuildTvUpdateSet(float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID, float? dcStableMaxVoltage, string terminalStatus,
+            float? dcStableMaxCurrent = null, float? currentHighLimit = null, float? currentLowLimit = null)
         {
-            return $"RES={FormatSqlNumber(RES)},TVMAXVOLTAGE={FormatSqlNumber(MaxVoltage)},DCW_STABLE_MAX_VOLTAGE={(dcStableMaxVoltage.HasValue ? FormatSqlNumber(dcStableMaxVoltage.Value) : "NULL")},TVMAXCURRENT={FormatSqlNumber(MaxCurrent)},TVRESULT={(TVResult ? 1 : 0)},TVMeterID='{EscapeSqlLiteral(TVMeterID)}',TVInfo='{EscapeSqlLiteral(TVInfo)}',TV_TERMINAL_CODE={TerminalStatusSql(terminalStatus)}";
+            return $"RES={FormatSqlNumber(RES)},TVMAXVOLTAGE={FormatSqlNumber(MaxVoltage)},DCW_STABLE_MAX_VOLTAGE={(dcStableMaxVoltage.HasValue ? FormatSqlNumber(dcStableMaxVoltage.Value) : "NULL")},"
+                + $"DCW_STABLE_MAX_CURRENT={FormatNullableNumber(dcStableMaxCurrent)},TV_CURRENT_HIGH_LIMIT={FormatNullableNumber(currentHighLimit)},TV_CURRENT_LOW_LIMIT={FormatNullableNumber(currentLowLimit)},"
+                + $"TVMAXCURRENT={FormatSqlNumber(MaxCurrent)},TVRESULT={(TVResult ? 1 : 0)},TVMeterID='{EscapeSqlLiteral(TVMeterID)}',TVInfo='{EscapeSqlLiteral(TVInfo)}',TV_TERMINAL_CODE={TerminalStatusSql(terminalStatus)}";
+        }
+
+        /// <summary>可空数值转 SQLite 字面量；未下发/不适用一律写 NULL，不写 0。</summary>
+        private static string FormatNullableNumber(float? value)
+        {
+            return value.HasValue ? FormatSqlNumber(value.Value) : "NULL";
         }
 
         /// <summary>
@@ -857,7 +945,8 @@ namespace SQLITEDATABASE
         /// <param name="terminalStatus">仪器确认的 ACW/DCW 原码，与 TVInfo 同行写入。通信异常和测前失败传空以清除残留。</param>
         /// <param name="stationCode">本轮工站代码；新建本轮结果行时优先使用，为空则读取本轮扫码行。</param>
         /// <param name="equipmentId">本轮设备编号；新建本轮结果行时优先使用，为空则读取本轮扫码行。</param>
-        public static bool UpdateTV(string WOCODE, string PARTNOID, string SN, float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID, float? dcStableMaxVoltage = null, string terminalStatus = null, string stationCode = null, string equipmentId = null)
+        public static bool UpdateTV(string WOCODE, string PARTNOID, string SN, float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID, float? dcStableMaxVoltage = null, string terminalStatus = null, string stationCode = null, string equipmentId = null,
+            float? dcStableMaxCurrent = null, float? currentHighLimit = null, float? currentLowLimit = null)
         {
             try
             {
@@ -869,7 +958,7 @@ namespace SQLITEDATABASE
                     return false;
                 }
 
-                string updateSet = BuildTvUpdateSet(RES, MaxVoltage, TVResult, MaxCurrent, TVInfo, TVMeterID, dcStableMaxVoltage, terminalStatus);
+                string updateSet = BuildTvUpdateSet(RES, MaxVoltage, TVResult, MaxCurrent, TVInfo, TVMeterID, dcStableMaxVoltage, terminalStatus, dcStableMaxCurrent, currentHighLimit, currentLowLimit);
                 string tvModePrefix = GetTvModePrefix(TVInfo);
 
                 if (tvModePrefix == "[ACW]" || tvModePrefix == "[DCW]")
@@ -905,7 +994,7 @@ namespace SQLITEDATABASE
                         out rowStationCode, out rowEquipmentId);
                     bool created = InsertElectricalTestRecord(WOCODE, PARTNOID, SN, rowStationCode, rowEquipmentId,
                         RES, MaxVoltage, TVResult, MaxCurrent, TVInfo, TVMeterID,
-                        "UpdateTV-新建本轮结果行", dcStableMaxVoltage, terminalStatus);
+                        "UpdateTV-新建本轮结果行", dcStableMaxVoltage, terminalStatus, dcStableMaxCurrent, currentHighLimit, currentLowLimit);
                     if (created)
                     {
                         WriteErrorLog("[追踪]UpdateTV-新建本轮结果行成功",
@@ -1063,10 +1152,11 @@ namespace SQLITEDATABASE
         /// <returns>插入成功返回true</returns>
         /// <param name="terminalStatus">仪器确认的 ACW/DCW 原码，与 TVInfo 同行写入。通信异常和测前失败传空以清除残留。</param>
         public static bool InsertTV_SecondTest(string WOCODE, string PARTNOID, string SN, string STATIONCODE, string EQUIPMENTID,
-            float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID, float? dcStableMaxVoltage = null, string terminalStatus = null)
+            float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID, float? dcStableMaxVoltage = null, string terminalStatus = null,
+            float? dcStableMaxCurrent = null, float? currentHighLimit = null, float? currentLowLimit = null)
         {
             return InsertElectricalTestRecord(WOCODE, PARTNOID, SN, STATIONCODE, EQUIPMENTID,
-                RES, MaxVoltage, TVResult, MaxCurrent, TVInfo, TVMeterID, "InsertTV_SecondTest", dcStableMaxVoltage, terminalStatus);
+                RES, MaxVoltage, TVResult, MaxCurrent, TVInfo, TVMeterID, "InsertTV_SecondTest", dcStableMaxVoltage, terminalStatus, dcStableMaxCurrent, currentHighLimit, currentLowLimit);
         }
 
         /// <summary>
@@ -1162,7 +1252,8 @@ namespace SQLITEDATABASE
         /// - 插入独立电测行时优先复制同 SN 最近一条非 IR 记录的拍照/压力结果，保证 IR 复用物理列时不反向污染普通耐压上下文。
         /// </summary>
         private static bool InsertElectricalTestRecord(string WOCODE, string PARTNOID, string SN, string STATIONCODE, string EQUIPMENTID,
-            float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID, string source, float? dcStableMaxVoltage = null, string terminalStatus = null)
+            float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID, string source, float? dcStableMaxVoltage = null, string terminalStatus = null,
+            float? dcStableMaxCurrent = null, float? currentHighLimit = null, float? currentLowLimit = null)
         {
             try
             {
@@ -1192,8 +1283,8 @@ namespace SQLITEDATABASE
                 }
 
                 // 插入新记录；身份字段统一转义，时间统一不变区域格式，与 CREATENEWLINE 口径一致
-                string sqlInsert = $"INSERT INTO BusbarCompressionData(PARTNOID,WOCODE,SN,EQUIPMENTID,STATIONCODE,DATETIME,TAKEPHOTO1,RES,TVMAXVOLTAGE,DCW_STABLE_MAX_VOLTAGE,TVMAXCURRENT,TVRESULT,TVMeterID,TVInfo,TV_TERMINAL_CODE,PRESSURE_MAX,PRESSURE_AVERAGE,PRESSURE_MIN,PRESSURE_RESULT) " +
-                    $"VALUES('{EscapeSqlLiteral(PARTNOID)}','{EscapeSqlLiteral(WOCODE)}','{EscapeSqlLiteral(SN)}','{EscapeSqlLiteral(EQUIPMENTID)}','{EscapeSqlLiteral(STATIONCODE)}','{DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture)}',{(takePhoto1 ? 1 : 0)},{FormatSqlNumber(RES)},{FormatSqlNumber(MaxVoltage)},{(dcStableMaxVoltage.HasValue ? FormatSqlNumber(dcStableMaxVoltage.Value) : "NULL")},{FormatSqlNumber(MaxCurrent)},{(TVResult ? 1 : 0)},'{EscapeSqlLiteral(TVMeterID)}','{EscapeSqlLiteral(TVInfo)}',{TerminalStatusSql(terminalStatus)},{FormatSqlNumber(pressureMax)},{FormatSqlNumber(pressureAvg)},{FormatSqlNumber(pressureMin)},{(pressureResult ? 1 : 0)})";
+                string sqlInsert = $"INSERT INTO BusbarCompressionData(PARTNOID,WOCODE,SN,EQUIPMENTID,STATIONCODE,DATETIME,TAKEPHOTO1,RES,TVMAXVOLTAGE,DCW_STABLE_MAX_VOLTAGE,DCW_STABLE_MAX_CURRENT,TV_CURRENT_HIGH_LIMIT,TV_CURRENT_LOW_LIMIT,TVMAXCURRENT,TVRESULT,TVMeterID,TVInfo,TV_TERMINAL_CODE,PRESSURE_MAX,PRESSURE_AVERAGE,PRESSURE_MIN,PRESSURE_RESULT) " +
+                    $"VALUES('{EscapeSqlLiteral(PARTNOID)}','{EscapeSqlLiteral(WOCODE)}','{EscapeSqlLiteral(SN)}','{EscapeSqlLiteral(EQUIPMENTID)}','{EscapeSqlLiteral(STATIONCODE)}','{DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture)}',{(takePhoto1 ? 1 : 0)},{FormatSqlNumber(RES)},{FormatSqlNumber(MaxVoltage)},{FormatNullableNumber(dcStableMaxVoltage)},{FormatNullableNumber(dcStableMaxCurrent)},{FormatNullableNumber(currentHighLimit)},{FormatNullableNumber(currentLowLimit)},{FormatSqlNumber(MaxCurrent)},{(TVResult ? 1 : 0)},'{EscapeSqlLiteral(TVMeterID)}','{EscapeSqlLiteral(TVInfo)}',{TerminalStatusSql(terminalStatus)},{FormatSqlNumber(pressureMax)},{FormatSqlNumber(pressureAvg)},{FormatSqlNumber(pressureMin)},{(pressureResult ? 1 : 0)})";
 
                 int c = excute_sql(sqlInsert, _connstr);
                 if (c > 0)
@@ -1394,7 +1485,8 @@ namespace SQLITEDATABASE
                 }
 
                 string escapedSn = EscapeSqlLiteral(SN);
-                string sql = $"SELECT ID, TAKEPHOTO1, RES, TVMAXVOLTAGE, DCW_STABLE_MAX_VOLTAGE, TVMAXCURRENT, TVMeterID, TVInfo, TVRESULT, PRESSURE_MAX, PRESSURE_AVERAGE, PRESSURE_MIN, PRESSURE_RESULT, TAKEPHOTO2 FROM BusbarCompressionData WHERE sn='{escapedSn}' AND (TVInfo LIKE '[ACW]%' OR TVInfo LIKE '[DCW]%' OR TVInfo LIKE '[IR]%') ORDER BY ID DESC";
+                string sql = $"SELECT ID, TAKEPHOTO1, RES, TVMAXVOLTAGE, DCW_STABLE_MAX_VOLTAGE, DCW_STABLE_MAX_CURRENT, TV_CURRENT_HIGH_LIMIT, TV_CURRENT_LOW_LIMIT, TVMAXCURRENT, TVMeterID, TVInfo, TVRESULT, PRESSURE_MAX, PRESSURE_AVERAGE, PRESSURE_MIN, PRESSURE_RESULT, TAKEPHOTO2 FROM BusbarCompressionData WHERE sn='{escapedSn}' AND (TVInfo LIKE '[ACW]%' OR TVInfo LIKE '[DCW]%' OR TVInfo LIKE '[IR]%') ORDER BY ID DESC";
+                // 标准线 reader 必须读回本批三列，供 CHECK1 上传 MES 时与本地值一致。
                 DataTable dt = Read(sql, _connstr);
                 if (dt == null || dt.Rows.Count == 0)
                 {
@@ -1435,6 +1527,9 @@ namespace SQLITEDATABASE
                         Res = ParseDbFloat(row["RES"]),
                         TVMaxVoltage = ParseDbFloat(row["TVMAXVOLTAGE"]),
                         DCStableMaxVoltage = ParseNullableVoltage(row["DCW_STABLE_MAX_VOLTAGE"]),
+                        DCStableMaxCurrent = ParseNullableVoltage(row["DCW_STABLE_MAX_CURRENT"]),
+                        CurrentHighLimit = ParseNullableVoltage(row["TV_CURRENT_HIGH_LIMIT"]),
+                        CurrentLowLimit = ParseNullableVoltage(row["TV_CURRENT_LOW_LIMIT"]),
                         TVMaxCurrent = ParseDbFloat(row["TVMAXCURRENT"]),
                         TVMeterID = row["TVMeterID"]?.ToString() ?? string.Empty,
                         TVInfo = tvInfo,
@@ -2149,6 +2244,9 @@ namespace SQLITEDATABASE
                     if (existing.Count == 0) throw new InvalidOperationException("工单库缺失 BusbarCompressionData 表");
 
                     AddColumnIfMissing(connection, existing, "DCW_STABLE_MAX_VOLTAGE", "REAL NULL");
+                    AddColumnIfMissing(connection, existing, "DCW_STABLE_MAX_CURRENT", "REAL NULL");
+                    AddColumnIfMissing(connection, existing, "TV_CURRENT_HIGH_LIMIT", "REAL NULL");
+                    AddColumnIfMissing(connection, existing, "TV_CURRENT_LOW_LIMIT", "REAL NULL");
                     AddColumnIfMissing(connection, existing, "TV_TERMINAL_CODE", "TEXT NULL");
                     AddColumnIfMissing(connection, existing, "FAILURE_CODE", "TEXT NULL");
                     AddColumnIfMissing(connection, existing, "FAILURE_NAME", "TEXT NULL");

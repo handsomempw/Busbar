@@ -38,6 +38,9 @@ namespace BusbarCompressionSystem.Utils
         /// <summary>参数回读失败（产品尚未测 → 低风险）。</summary>
         public const string ParamReadbackFail = "PARAM_READBACK_FAIL";
 
+        /// <summary>未加压可复测-仪器连接失败：Start() 入口连接失败或仪器实例为空，启动指令未发出、未进入加压测试 → NG3 可复测。</summary>
+        public const string NoPressureConnectFail = "TV_NO_PRESSURE_CONNECT_FAIL";
+
         /// <summary>AOI 不良（原 NG4）。</summary>
         public const string AoiNg = "AOI_NG";
 
@@ -64,6 +67,12 @@ namespace BusbarCompressionSystem.Utils
         /// <summary>通讯异常（产品已测但结果不可信 → 高风险，客户决策 2-b）。</summary>
         public const string CommFail = "COMM_FAIL";
 
+        /// <summary>ACW 交流耐压测试超时未完成（已测但无可信结束态，沿用现 NG2 高风险口径）。</summary>
+        public const string TvAcwTimeout = "TV_ACW_TIMEOUT";
+
+        /// <summary>DCW 直流耐压测试超时未完成（已测但无可信结束态，沿用现 NG2 高风险口径）。</summary>
+        public const string TvDcwTimeout = "TV_DCW_TIMEOUT";
+
         /// <summary>复测次数达上限 / 历史 NG2 锁定。</summary>
         public const string RetestLimit = "RETEST_LIMIT";
 
@@ -88,7 +97,9 @@ namespace BusbarCompressionSystem.Utils
             RetestLimit,                                            // 次数用尽/历史锁定，最高优先
             TvBreakdown, TvShort, TvHiLimit,                        // 仪器判定类 NG2
             CommFail,                                               // 通讯类 NG2
+            TvAcwTimeout, TvDcwTimeout,                             // 测试超时类 NG2（与现网 COMM_FAIL 同级，不改变原有码之间的相对顺序）
             ParamDownloadFail, ParamReadbackFail,                   // 未测类 NG3（客户决策 2-b：产品还没测）
+            NoPressureConnectFail,                                  // 未加压连接失败 NG3（不进 NG2 高风险优先级组）
             TvLoLimit, PressureOver, ResOver, AoiNg, TestAbort,
             ConfigError, PrePhotoNg, CheckFailed, AoiLimit, CheckData, TvCheck
         };
@@ -105,6 +116,7 @@ namespace BusbarCompressionSystem.Utils
                 { CheckFailed, "数据库核验失败" },
                 { ParamDownloadFail, "参数下发失败" },
                 { ParamReadbackFail, "参数回读失败" },
+                { NoPressureConnectFail, "未加压可复测-仪器连接失败" },
                 { AoiNg, "AOI不良" },
                 { AoiLimit, "AOI复测次数达上限" },
                 { CheckData, "阻值或压力数据异常" },
@@ -113,6 +125,8 @@ namespace BusbarCompressionSystem.Utils
                 { TvShort, "短路" },
                 { TvHiLimit, "超上限" },
                 { CommFail, "通讯异常" },
+                { TvAcwTimeout, "交流耐压测试超时" },
+                { TvDcwTimeout, "直流耐压测试超时" },
                 { RetestLimit, "复测次数达上限" },
                 { TvResultLost, "电测结果落库异常" },
                 { ConfigError, "配置错误" }
@@ -130,6 +144,7 @@ namespace BusbarCompressionSystem.Utils
                 { CheckFailed, RiskLevel.Photo },
                 { ParamDownloadFail, RiskLevel.Low },
                 { ParamReadbackFail, RiskLevel.Low },
+                { NoPressureConnectFail, RiskLevel.Low },
                 { AoiNg, RiskLevel.Aoi },
                 { AoiLimit, RiskLevel.Aoi },
                 { CheckData, RiskLevel.Low },
@@ -138,6 +153,8 @@ namespace BusbarCompressionSystem.Utils
                 { TvShort, RiskLevel.High },
                 { TvHiLimit, RiskLevel.High },
                 { CommFail, RiskLevel.High },
+                { TvAcwTimeout, RiskLevel.High },
+                { TvDcwTimeout, RiskLevel.High },
                 { RetestLimit, RiskLevel.High },
                 { TvResultLost, RiskLevel.High },                        // 真测过但结果落库异常：NG2 高风险锁定
                 { ConfigError, RiskLevel.None }                          // 配置错误不参与风险锁定（PRD 9.4）

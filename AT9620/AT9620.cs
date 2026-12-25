@@ -130,6 +130,14 @@ namespace AT9620
         public const int UnknownStatusConfirmCount = 3;
 
         /// <summary>
+        /// 测试监控阶段区分「已加压后长时间无响应（断线/死机）」与「仪器持续有响应但测满时长未收束」的连续 Fetch 失败轮数阈值。
+        /// 依据现有轮询节奏：单次 GetProcess() 最坏 = FetchMaxAttempts(5) × (PostSendDelayMs(100) + FetchReceiveTimeoutMs(200))
+        /// + 4 × FetchRetryDelayMs(100) ≈ 1.9 s；连续 3 轮约 5.7 s 无任何有效 Fetch 应答，视为通信中断而非正常测试超时。
+        /// 达到该阈值时超时分支不置 TimedOut，按通信异常（COMM_FAIL / NG2）归档，与测试超时码明确区分。
+        /// </summary>
+        public const int TestDisconnectFetchFailureThreshold = 3;
+
+        /// <summary>
         /// 已知结束态的回读确认窗口长度（含首次收到的那一次）。
         /// 语义（客户第 3 轮决策 1）：
         ///   · 窗口内 N 次状态字段全一致 → 采信；
@@ -443,7 +451,8 @@ namespace AT9620
                 var c = connect(IP, Port);
                 if (!c)
                 {
-                    return new Result { Error = "连接失败" };
+                    // 入口连接失败发生在 _Start() 之前：未发 START、未进入加压测试，标准线归档为未加压 NG3 可复测。
+                    return new Result { Error = "连接失败", StartNotExecuted = true };
                 }
 
                 return _Start();
@@ -783,6 +792,8 @@ namespace AT9620
             // 初始化测试监控变量
             ResultTVProcess resultTVProcess = new ResultTVProcess(); // 测试过程数据接收对象
             DateTime dt = DateTime.Now; // 记录测试开始时间
+            DateTime lastSuccessfulFetchAt = dt; // 最近一次成功 Fetch 的时间，用于区分持续响应与中途断线
+            int consecutiveFetchFailures = 0; // 连续 GetProcess() 失败轮数
             // 计算理论测试总时间 = 上升时间 + 保持时间 + 下降时间
             float totaltime = TVParameter.TestTime + TVParameter.RiseTime + TVParameter.FallTime;
             Diag($"【进入监控】已发 FUNCtion:STARt，理论总时长={totaltime}s（上升{TVParameter.RiseTime}+保持{TVParameter.TestTime}+下降{TVParameter.FallTime}），上位机超时判定={totaltime + 2}s（+2s缓冲）");
@@ -807,6 +818,7 @@ namespace AT9620
             double lastSampleElapsedPc = 0;
             var dwellClock = Stopwatch.StartNew();
             var dcStableVoltage = new DcStableVoltageAccumulator();
+            var dcStableCurrent = new DcStableCurrentAccumulator();
             bool hasTrustedTerminalStatus = false;
 
             void TryDiagLastSample()
@@ -918,6 +930,8 @@ namespace AT9620
                     resultTVProcess = GetProcess();
                     if (resultTVProcess.Success)
                     {
+                        lastSuccessfulFetchAt = DateTime.Now;
+                        consecutiveFetchFailures = 0;
                         var st = resultTVProcess.Value.status;
                         double elapsedPc = (DateTime.Now - dt).TotalSeconds;
                         var v = resultTVProcess.Value.Voltage;
@@ -927,7 +941,12 @@ namespace AT9620
                         if (TVParameter.TestMode == TestMode.DCW)
                         {
                             dcStableVoltage.AddSample(st, v, dwellClock.Elapsed.TotalSeconds);
-                            if (st == "Ramp Down" || IsKnownTerminalStatus(st)) dcStableVoltage.EndDwell();
+                            dcStableCurrent.AddSample(st, cur, dwellClock.Elapsed.TotalSeconds);
+                            if (st == "Ramp Down" || IsKnownTerminalStatus(st))
+                            {
+                                dcStableVoltage.EndDwell();
+                                dcStableCurrent.EndDwell();
+                            }
                         }
 
                         // 触发数据接收事件，通知上层应用更新界面显示
@@ -1036,6 +1055,7 @@ namespace AT9620
                         // ↓ 以下为原有代码，一字不改
                         // 采样失败（超时/空包等）与“状态字段可疑”分属不同路径：中断连续可疑计数，避免与空包混算
                         unknownStatusStreak = 0;
+                        consecutiveFetchFailures++;
                         double failElapsedPc = (DateTime.Now - dt).TotalSeconds;
                         string rawPart = string.IsNullOrEmpty(LastFetchRaw) ? "(空)" : LastFetchRaw;
                         string phaseRef = lastSuccessParsedStatus ?? "尚无成功解析";
@@ -1060,7 +1080,17 @@ namespace AT9620
                             break;
                         }
 
-                        r.Error = "测试超时未完成";
+                        // 已实际加压后：仪器一直有响应但测满时长未收束 → ACW/DCW 测试超时；
+                        // 已加压后长时间无响应（连续 Fetch 失败达到阈值）→ 通信异常 COMM_FAIL。
+                        // 两者同为 NG2 高风险，但故障码分开；从未成功 Fetch 的通信中断也保持 COMM_FAIL。
+                        // 短工艺按总超时窗口的一半收紧轮数阈值，避免窗口小于 3 轮耗时时把断线误记为超时。
+                        int disconnectThreshold = Math.Max(1, Math.Min(TestDisconnectFetchFailureThreshold,
+                            (int)Math.Floor((totaltime + 2) / 2)));
+                        r.TimedOut = successPollCount > 0
+                            && consecutiveFetchFailures < disconnectThreshold;
+                        r.Error = r.TimedOut
+                            ? "测试超时未完成"
+                            : $"通信异常：测试中连续{consecutiveFetchFailures}轮无有效Fetch响应（末次成功Fetch距超时={(DateTime.Now - lastSuccessfulFetchAt).TotalSeconds:F1}s）";
                         Diag($"【结束】上位机判定超时（PC已耗时 > {totaltime + 2}s），最后成功解析阶段={lastSuccessParsedStatus ?? "无"}");
                         TryDiagLastSample();
                         // 与通信异常同属上位机单方面收工：仪器可能仍在输出，先 STOP 再退出
@@ -1083,6 +1113,7 @@ namespace AT9620
             //{
             r.Recordstr = strrecord;
             r.DCStableMaxVoltage = hasTrustedTerminalStatus ? dcStableVoltage.MaxVoltage : null;
+            r.DCStableMaxCurrent = hasTrustedTerminalStatus ? dcStableCurrent.MaxCurrent : null;
             //}
 
             // 返回测试结果
@@ -1409,6 +1440,18 @@ namespace AT9620
         public bool PreStartReadbackFailed { get; internal set; }
 
         /// <summary>
+        /// Start() 入口 TCP 连接失败或仪器实例为空，启动指令从未发出、代码可证未加压。
+        /// 标准线据此归档为未加压可复测 NG3，与已测通信异常 COMM_FAIL 区分。
+        /// </summary>
+        public bool StartNotExecuted { get; set; }
+
+        /// <summary>
+        /// 已进入有效过程采样但超过理论总时长仍未取得可信结束态，且非通信中断/未知状态等真通信异常。
+        /// 标准线据此归档 ACW/DCW 测试超时；双Y与点检忽略该标志。
+        /// </summary>
+        public bool TimedOut { get; internal set; }
+
+        /// <summary>
         /// ACW/DCW 结束态确认后采信的仪器原码。缺包沿用首个结束态，矛盾或未取得结论时为空。
         /// 过程回调仅反映当前采样，归档和分流以本字段为准。参数命令及查询响应沿用 Value。
         /// </summary>
@@ -1421,6 +1464,13 @@ namespace AT9620
 
         /// <summary>直流保压首次采样满 2 秒后的最大采样电压，单位 V；未取得有效采样时为空。</summary>
         public float? DCStableMaxVoltage { get; set; }
+
+        /// <summary>
+        /// 直流保压首次采样满 2 秒后的最大采样电流原始值（Fetch 第 5 段原样保存，不换算、不猜单位；
+        /// 协议文档记电流 mA、手册 FETCh? 示例带 kV/mA 后缀，实际量级以仪器报文与现场标注为准）。
+        /// 未取得有效采样或结果不可信时为空。
+        /// </summary>
+        public float? DCStableMaxCurrent { get; set; }
 
     }
 
@@ -1453,6 +1503,45 @@ namespace AT9620
         }
 
         /// <summary>仪器进入下降阶段或可信结束态时结束本次保压电压统计。</summary>
+        public void EndDwell()
+        {
+            if (dwellStartedSeconds.HasValue) dwellEnded = true;
+        }
+    }
+
+    /// <summary>
+    /// 统计一次 DCW 测试中首次收到 Dwell 后满 2 秒至离开 Dwell 的最大有效电流原始采样值。
+    /// 与 <see cref="DcStableVoltageAccumulator"/> 使用同一窗口，仅按仪器 Fetch 原值比较，不做单位换算；
+    /// 保压电流可以为 0，因此只排除 NaN/Infinity 与负值。
+    /// </summary>
+    public sealed class DcStableCurrentAccumulator
+    {
+        private double? dwellStartedSeconds;
+        private bool dwellEnded;
+
+        /// <summary>符合统计窗口的最大电流原始值；尚无有效值时为空。</summary>
+        public float? MaxCurrent { get; private set; }
+
+        /// <summary>按仪器阶段与上位机单调时钟接收一次采样。</summary>
+        /// <param name="status">仪器 Fetch 阶段原文。</param>
+        /// <param name="current">仪器 Fetch 电流原始采样值，不换算。</param>
+        /// <param name="elapsedSeconds">本次测试单调时钟时间，单位秒。</param>
+        public void AddSample(string status, float current, double elapsedSeconds)
+        {
+            if (dwellEnded) return;
+            if (status == "Ramp Down")
+            {
+                dwellEnded = true;
+                return;
+            }
+            if (status != "Dwell") return;
+            if (!dwellStartedSeconds.HasValue) dwellStartedSeconds = elapsedSeconds;
+            if (elapsedSeconds - dwellStartedSeconds.Value < 2 || float.IsNaN(current) ||
+                float.IsInfinity(current) || current < 0) return;
+            if (!MaxCurrent.HasValue || current > MaxCurrent.Value) MaxCurrent = current;
+        }
+
+        /// <summary>仪器进入下降阶段或可信结束态时结束本次保压电流统计。</summary>
         public void EndDwell()
         {
             if (dwellStartedSeconds.HasValue) dwellEnded = true;

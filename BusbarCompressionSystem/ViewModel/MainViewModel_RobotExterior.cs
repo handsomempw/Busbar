@@ -375,10 +375,11 @@ namespace BusbarCompressionSystem.ViewModel
                     continue;
                 }
                 var persistedTvInfo = GetLocalizedTvStatus(row.TVInfo);
-                bool saveOk = MES_ORACLE_DATABASE.MES_ORACLE_DATABASE.SaveBusBarData(
+                bool saveOk = MES_ORACLE_DATABASE.MES_ORACLE_DATABASE.SaveStandardBusBarData(
                     stationCode, machineId, partnoid, wocode, sn,
                     row.TakePhoto1, row.Res, row.TVMaxVoltage, row.DCStableMaxVoltage, row.TVMaxCurrent, row.TVMeterID, persistedTvInfo, row.TVResult,
-                    row.PressureMax, row.PressureAverage, row.PressureMin, row.PressureResult, row.TakePhoto2, resultstr);
+                    row.PressureMax, row.PressureAverage, row.PressureMin, row.PressureResult, row.TakePhoto2, resultstr,
+                    row.DCStableMaxCurrent, row.CurrentHighLimit, row.CurrentLowLimit);
                 if (saveOk) sqlite.MarkMesUploaded(wocode, partnoid, sn, row.Id);
 
                 writeLog($"[{stageTag}] MES过程数据上传{(saveOk ? "成功" : "失败")}，SN={sn}, WO={wocode}, 模式={row.TestMode}, TVInfo={persistedTvInfo}, 结果={resultstr}", !saveOk);

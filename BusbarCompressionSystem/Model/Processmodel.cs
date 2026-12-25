@@ -42,6 +42,29 @@ namespace BusbarCompressionSystem.Model
         [XmlIgnore]
         public int RetestEntryLimit { get; set; } = 0;
 
+        /// <summary>本批 MES 参数下发成功解析的 ACW/DCW 电流上下限快照（mA），未下发为 NULL。
+        /// 电测落库时按本行模式取对应一组立即拷贝，避免上传时刻读到换批后的可变参数对象默认值。</summary>
+        [XmlIgnore]
+        public string MesCurrentLimitWoCode { get; set; }
+        [XmlIgnore]
+        public float? AcwCurrentHighLimit { get; set; }
+        [XmlIgnore]
+        public float? AcwCurrentLowLimit { get; set; }
+        [XmlIgnore]
+        public float? DcwCurrentHighLimit { get; set; }
+        [XmlIgnore]
+        public float? DcwCurrentLowLimit { get; set; }
+
+        /// <summary>清空本批 MES 电流上下限快照（参数下发开始时调用）。</summary>
+        public void ClearMesCurrentLimitSnapshot()
+        {
+            MesCurrentLimitWoCode = null;
+            AcwCurrentHighLimit = null;
+            AcwCurrentLowLimit = null;
+            DcwCurrentHighLimit = null;
+            DcwCurrentLowLimit = null;
+        }
+
         #region 耐压测试参数
 
         /// <summary>

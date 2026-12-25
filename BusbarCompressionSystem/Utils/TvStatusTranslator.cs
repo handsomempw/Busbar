@@ -144,6 +144,20 @@ namespace BusbarCompressionSystem.Utils
         public const string CommunicationFailureStatus = "通信异常";
 
         /// <summary>
+        /// AT9620 测试超时专用状态标记（不带 [ACW]/[DCW] 前缀）。
+        /// 属于上位机诊断结论，不是仪器可信结束态，严禁加入 <see cref="DefaultMappings"/> 或耐压状态映射 XML。
+        /// 标准线按模式前缀分别映射为 <see cref="NgFailureCodes.TvAcwTimeout"/> / <see cref="NgFailureCodes.TvDcwTimeout"/>。
+        /// </summary>
+        public const string TestTimeoutStatus = "测试超时未完成";
+
+        /// <summary>判断 TVInfo 是否为 ACW/DCW 测试超时标记（可带模式前缀）。</summary>
+        public static bool IsTestTimeoutEvidence(string status)
+        {
+            string text = RemoveTestModePrefix(status)?.Trim() ?? string.Empty;
+            return string.Equals(text, TestTimeoutStatus, StringComparison.Ordinal);
+        }
+
+        /// <summary>
         /// 参数下发失败时写入 SQLite 的固定状态标记。
         /// 与 <see cref="CommunicationFailureStatus"/> 严格区分：参数下发失败时产品<b>尚未测试</b> → 低风险可复测（NG3），
         /// 而通讯异常时产品<b>已测但结果不可信</b> → 高风险不可复测（NG2）。二者绝不能共用同一个 marker。
@@ -154,6 +168,19 @@ namespace BusbarCompressionSystem.Utils
         /// 参数回读失败时写入 SQLite 的固定状态标记（同属"产品尚未测试"→ NG3）。
         /// </summary>
         public const string ParameterReadbackFailureStatus = "参数回读失败";
+
+        /// <summary>
+        /// Start() 入口连接失败 / 仪器实例为空的专用 TVInfo 标记（不带 ACW/DCW 前缀）。
+        /// 启动指令未发出、代码可证未加压，标准线归 NG3 可复测，与 <see cref="CommunicationFailureStatus"/> 明确区分。
+        /// </summary>
+        public const string NoPressureConnectFailureStatus = "未加压可复测-仪器连接失败";
+
+        /// <summary>判断 TVInfo 是否为「未加压可复测-仪器连接失败」标记（可带模式前缀）。</summary>
+        public static bool IsNoPressureConnectFailureEvidence(string status)
+        {
+            string text = RemoveTestModePrefix(status)?.Trim() ?? string.Empty;
+            return string.Equals(text, NoPressureConnectFailureStatus, StringComparison.Ordinal);
+        }
 
         /// <summary>A 类（绕开耐压、本轮无电测）的 TVInfo 归档标记前缀，不是仪器状态。</summary>
         public const string NotTestedMarkerPrefix = "[NOTESTED]";
@@ -194,7 +221,8 @@ namespace BusbarCompressionSystem.Utils
         /// <returns>状态表示"已测但结果不可信"时返回 true。</returns>
         public static bool IsCommunicationFailure(string status)
         {
-            if (IsNotTestedEvidence(status) || IsTvResultLostEvidence(status)) return false;
+            if (IsNotTestedEvidence(status) || IsTvResultLostEvidence(status)
+                || IsTestTimeoutEvidence(status) || IsNoPressureConnectFailureEvidence(status)) return false;
             string text = RemoveTestModePrefix(status)?.Trim() ?? string.Empty;
             return text.StartsWith(CommunicationFailureStatus, StringComparison.OrdinalIgnoreCase);
         }
@@ -356,6 +384,18 @@ namespace BusbarCompressionSystem.Utils
                 configured = true;
                 return true;
             }
+            if (IsTestTimeoutEvidence(tvInfo))
+            {
+                risk = RiskLevel.High;
+                configured = true;
+                return true;
+            }
+            if (IsNoPressureConnectFailureEvidence(tvInfo))
+            {
+                risk = RiskLevel.Low;
+                configured = true;
+                return true;
+            }
 
             string text = RemoveTestModePrefix(tvInfo)?.Trim() ?? string.Empty;
             if (text.Length == 0) return false;
@@ -403,6 +443,16 @@ namespace BusbarCompressionSystem.Utils
                 return NgFailureCodes.ParamReadbackFail;
             if (text.StartsWith(ParameterDownloadFailureStatus, StringComparison.OrdinalIgnoreCase))
                 return NgFailureCodes.ParamDownloadFail;
+            if (IsNoPressureConnectFailureEvidence(tvInfo))
+                return NgFailureCodes.NoPressureConnectFail;
+
+            // ①-b ACW/DCW 测试超时未完成（已测但无可信结束态；按行模式前缀分开记码，等级保持 NG2）
+            if (IsTestTimeoutEvidence(tvInfo))
+            {
+                return string.Equals(ExtractTestMode(tvInfo), "ACW", StringComparison.OrdinalIgnoreCase)
+                    ? NgFailureCodes.TvAcwTimeout
+                    : NgFailureCodes.TvDcwTimeout;
+            }
 
             // ② 真通讯异常 / 未知码（产品已测或结果不可信）
             if (IsCommunicationFailure(tvInfo)) return NgFailureCodes.CommFail;

@@ -17,10 +17,11 @@ $sources = @(
     (Join-Path $utils 'NgFailureCodes.cs'),
     (Join-Path $utils 'NgFailureClassifier.cs'),
     (Join-Path $utils 'NgStatusRuleTable.cs'),
+    (Join-Path $utils 'TvStatusTranslator.cs'),
     (Join-Path $PSScriptRoot 'NgClassifierSmoke.cs')
 )
 
-$cscArgs = @('/nologo', '/target:exe', '/platform:x64', "/out:$probeExe") + $sources
+$cscArgs = @('/nologo', '/target:exe', '/platform:x64', '/r:System.Xml.dll', '/r:System.Xml.Linq.dll', "/out:$probeExe") + $sources
 & $compiler $cscArgs
 if ($LASTEXITCODE -ne 0) { throw 'NG classifier smoke test compilation failed.' }
 

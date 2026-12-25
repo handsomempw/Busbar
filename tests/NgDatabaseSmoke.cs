@@ -30,7 +30,7 @@ internal static class NgDatabaseSmoke
         }
     }
 
-    /// <summary>造一个升级前的表结构（不含 FAILURE_CODE/RISK_LEVEL/FAILURE_NAME/RETEST_SEQ/DCW_STABLE_MAX_VOLTAGE）。</summary>
+    /// <summary>造一个升级前的表结构（不含 FAILURE_CODE/RISK_LEVEL/FAILURE_NAME/RETEST_SEQ/DCW_STABLE_MAX_VOLTAGE 及本批新增三列）。</summary>
     internal static void CreateLegacyDatabase(string path)
     {
         SQLiteConnection.CreateFile(path);
@@ -87,7 +87,7 @@ internal static class NgDatabaseSmoke
         Execute("Data Source=" + Path.Combine(directory, "MIG.db"), "INSERT INTO BusbarCompressionData(SN,TVInfo,TAKEPHOTO1) VALUES('HISTORY','[DCW]PASS',1)");
         string migConnection = sqlite.CheckDataBase("MIG", "P", "HISTORY");
         Require(!string.IsNullOrEmpty(migConnection), "TC-26 迁移后连接串不应为空");
-        foreach (string column in new[] { "TV_TERMINAL_CODE", "DCW_STABLE_MAX_VOLTAGE", "FAILURE_CODE", "FAILURE_NAME", "RISK_LEVEL", "RETEST_SEQ" })
+        foreach (string column in new[] { "TV_TERMINAL_CODE", "DCW_STABLE_MAX_VOLTAGE", "DCW_STABLE_MAX_CURRENT", "TV_CURRENT_HIGH_LIMIT", "TV_CURRENT_LOW_LIMIT", "FAILURE_CODE", "FAILURE_NAME", "RISK_LEVEL", "RETEST_SEQ", "MES_UPLOADED" })
             Require(HasColumn(migConnection, column), "TC-26 迁移后缺少列：" + column);
         DataTable history = sqlite.Read("SELECT FAILURE_CODE, RISK_LEVEL, FAILURE_NAME, RETEST_SEQ FROM BusbarCompressionData WHERE SN='HISTORY'", migConnection);
         Require(history.Rows.Count == 1 && history.Rows[0].IsNull(0) && history.Rows[0].IsNull(1) && history.Rows[0].IsNull(2) && history.Rows[0].IsNull(3),
