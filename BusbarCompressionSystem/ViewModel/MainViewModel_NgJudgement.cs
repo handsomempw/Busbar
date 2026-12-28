@@ -39,11 +39,16 @@ namespace BusbarCompressionSystem.ViewModel
 
             string terminalStatus = null;
             sqlite.NgJudgementRow row = null;
+            string queryFailureReason = null;
+            sqlite.DbQueryState queryState = sqlite.DbQueryState.Found;
             if (!isInspection)
             {
-                if (!sqlite.TryLoadNgJudgementRow(wocode, partnoid, sn, out row))
+                if (!sqlite.TryLoadNgJudgementRowEx(wocode, partnoid, sn, out row, out queryState, out queryFailureReason))
                 {
-                    writeLog($"[{stageTag}] 工单={wocode}，SN={sn}，未取得本轮非IR记录，按NG1报工，详见数据库日志", true);
+                    string causeText = queryState == sqlite.DbQueryState.QueryFailed
+                        ? $"数据库查询失败（{queryFailureReason}，非记录不存在）"
+                        : "真没记录（未扫码/绕站，未重试）";
+                    writeLog($"[{stageTag}] 工单={wocode}，SN={sn}，{causeText}，保持现有NG1判定与上传报工口径，详见数据库日志", true);
                     return NgFailureClassifier.Classify(new NgJudgementInput { PersistedFailureCode = NgFailureCodes.CheckFailed });
                 }
             }
@@ -84,7 +89,11 @@ namespace BusbarCompressionSystem.ViewModel
 
             TvStatusTranslator.ApplyTerminalEvidence(ref input, terminalStatus);
             NgJudgement judgement = NgFailureClassifier.Classify(input);
+            // TAKEPHOTO1 为空（拍照结果未知）与明确为 0（拍照不良）在日志上分开，
+            // 但判定输入与既有口径保持一致，仍按 PRE_PHOTO_NG/NG1 分流。
             string detail = input.TvCommunicationFailure ? "仪器未形成可信结束态"
+                : row != null && !row.TakePhoto1State.HasValue ? "TAKEPHOTO1为空，拍照结果未知（非拍照不良），保持现有NG1口径"
+                : row != null && row.TakePhoto1State.HasValue && !row.TakePhoto1State.Value ? "明确前检拍照不良（TAKEPHOTO1=0）"
                 : !input.TakePhoto1 ? "未取得前检合格记录"
                 : input.Res < 0 ? "阻值缺失、解析失败或无效"
                 : input.TvMaxVoltage <= 0 ? "无有效峰值电压"

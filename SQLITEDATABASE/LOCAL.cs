@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Data;
 using System.Linq;
@@ -14,11 +15,324 @@ using System.Globalization; // 使用InvariantCulture格式化浮点数，避免
 
 namespace SQLITEDATABASE
 {
+    // ============================================================================
+    //  !!! 并发模型与三条硬规矩（本地 SQLite 工单库并发兜底，2026-12-28）!!!
+    //  流水线多线程（扫码、拍照留底、耐压1/2、CHECK1、CHECK2、PLC 轮询、点检、双Y）
+    //  同时读写同一个「数据库\{WOCODE}.db」。SQLite 默认 rollback journal 模式下，
+    //  写事务会阻塞读，且上层曾把「查询失败」误当「记录不存在」判 NG1。
+    //  本类负责全部工单库 SQL 执行与锁兜底，任何调用方不得绕过本类直接拼连接串。
+    //
+    //  硬规矩 1：读写一律走本类（连接串唯一构造入口 BuildWorkOrderConnectionString），
+    //            禁止各调用点自拼 Data Source / Default Timeout。
+    //  硬规矩 2：查到 / 真没记录 / 查询失败（locked/busy）三种结果必须分开；
+    //            真没记录立即按原口径走，绝不重试；仅锁/查询失败单次等待设计 2 秒（实际驱动超调约 3 秒封顶）。
+    //  硬规矩 3：持进程内串行锁期间，禁止调用 PLC、MES Oracle、界面 Dispatcher
+    //            和长时间文件操作；日志只写独立文件（锁序恒为 串行锁 -> dbFileLocker -> 日志锁）。
+    //  架构与实测证据：doc/本地数据库并发与架构说明.md
+    //  实施与回归证据：doc/需求实施-数据库并发兜底-2026-12-28/
+    // ============================================================================
     public partial class sqlite
     {
         private static object perfLogLocker = new object(); //性能日志文件锁
         private static object errorLogLocker = new object(); //数据库异常日志文件锁
-        private static object dbFileLocker = new object(); //数据库文件操作锁
+        private static object dbFileLocker = new object(); //数据库文件操作锁（仅保护建库/补列，保留）
+
+        #region 并发兜底基础设施（进程内按库串行锁 / 统一连接串 / 锁等待与计数）
+
+        /// <summary>单次直连语句的 busy_timeout（ms）。注意：连接串 Default Timeout 不设置 busy_timeout，必须显式 PRAGMA。</summary>
+        private const int DbBusyTimeoutMs = 2000;
+
+        /// <summary>
+        /// 锁等待档位（ms）：单次等待设计 2 秒、不多轮重试（主人 2026-12-28 定口径）。
+        /// 忙等本身连续等锁释放，多轮重试只会叠加驱动超调；四家复审实测实际约 3.2 秒封顶。
+        /// 命令超时粒度为整秒，故与 CommandTimeout 同步为 2 秒；实测 PRAGMA 忙等实际耗时长于设计值（约 3.2 秒），以实测为准。
+        /// 双Y落库 InsertDualYTestAttempt 自带重试为已知例外，本批不改，见架构说明。
+        /// </summary>
+        private static readonly int[] DbLockBusyMs = new int[] { 2000 };
+
+        /// <summary>按工单库文件绝对路径区分的进程内串行锁；不同工单互不阻塞。</summary>
+        private static readonly ConcurrentDictionary<string, object> _dbGates =
+            new ConcurrentDictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+
+        private static long _dbLockRetrySuccessCount;
+        private static long _dbLockExhaustedCount;
+
+        /// <summary>读取累计锁等待成功/等待耗尽次数，供日志与离线测试核对。</summary>
+        public static void GetDbLockCounters(out long retrySuccess, out long exhausted)
+        {
+            retrySuccess = Interlocked.Read(ref _dbLockRetrySuccessCount);
+            exhausted = Interlocked.Read(ref _dbLockExhaustedCount);
+        }
+
+        /// <summary>
+        /// 可重入串行锁租约：Monitor 按线程可重入，覆盖 CREATENEWLINE -> ClearTvResultPendingCommit
+        /// 及 Check1/Check2 -> Read 等同线程嵌套调用，不产生自死锁。
+        /// </summary>
+        private sealed class DbGateLease : IDisposable
+        {
+            private readonly object _gate;
+            private bool _released;
+
+            internal DbGateLease(object gate)
+            {
+                _gate = gate;
+                Monitor.Enter(gate);
+            }
+
+            public void Dispose()
+            {
+                if (_released) return;
+                _released = true;
+                Monitor.Exit(_gate);
+            }
+        }
+
+        private static IDisposable EnterDbGate(string dbPath)
+        {
+            string key = string.IsNullOrWhiteSpace(dbPath) ? "DEFAULT" : Path.GetFullPath(dbPath);
+            return new DbGateLease(_dbGates.GetOrAdd(key, _ => new object()));
+        }
+
+        private static IDisposable EnterWorkOrderGate(string wocode)
+        {
+            return EnterDbGate(GetWorkOrderDbPath(wocode));
+        }
+
+        private static IDisposable EnterConnectionGate(string connstring)
+        {
+            return EnterDbGate(GetDbPathFromConnectionString(connstring));
+        }
+
+        private static string GetWorkOrderDbPath(string wocode)
+        {
+            return Path.Combine(Environment.CurrentDirectory, "数据库", $"{wocode}.db");
+        }
+
+        private static string GetDbPathFromConnectionString(string connstring)
+        {
+            try
+            {
+                var builder = new SQLiteConnectionStringBuilder(connstring);
+                if (!string.IsNullOrWhiteSpace(builder.DataSource))
+                    return Path.GetFullPath(builder.DataSource);
+            }
+            catch { }
+            return connstring ?? "DEFAULT";
+        }
+
+        /// <summary>
+        /// 工单库连接串唯一构造入口：所有 SQLite 连接串只允许由此构造，禁止调用点自拼。
+        /// 实测连接串 Default Timeout 不设置 busy_timeout，仅保留兼容；真正等待靠 Open 后显式 PRAGMA。
+        /// </summary>
+        private static string BuildWorkOrderConnectionString(string dbPath, bool readOnly = false, bool failIfMissing = true)
+        {
+            string fullPath = Path.GetFullPath(dbPath);
+            return readOnly
+                ? $"Data Source={fullPath};Read Only=True;FailIfMissing=True;Pooling=false;Default Timeout={DbBusyTimeoutMs / 1000}"
+                : $"Data Source={fullPath};Pooling=true;FailIfMissing={(failIfMissing ? "true" : "false")};Default Timeout={DbBusyTimeoutMs / 1000}";
+        }
+
+        /// <summary>判定读取的三种语义。严禁把 QueryFailed 合并到 NoRows。</summary>
+        public enum DbQueryState
+        {
+            /// <summary>查询成功且至少 1 行。</summary>
+            Found = 0,
+            /// <summary>查询成功但 0 行：真没记录，立即按既有口径走，不重试。</summary>
+            NoRows = 1,
+            /// <summary>查询执行失败（含 locked/busy 等待耗尽）：与记录不存在分开记录。</summary>
+            QueryFailed = 2
+        }
+
+        /// <summary>识别 SQLite locked/busy（含 SQLiteErrorCode.SQLITE_BUSY=5 / SQLITE_LOCKED=6）。</summary>
+        private static bool IsSqliteLockException(Exception ex)
+        {
+            for (Exception cur = ex; cur != null; cur = cur.InnerException)
+            {
+                string msg = cur.Message ?? string.Empty;
+                if (msg.IndexOf("locked", StringComparison.OrdinalIgnoreCase) >= 0
+                    || msg.IndexOf("busy", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+
+                var codeProp = cur.GetType().GetProperty("ErrorCode");
+                if (codeProp != null)
+                {
+                    try
+                    {
+                        int code = Convert.ToInt32(codeProp.GetValue(cur, null), CultureInfo.InvariantCulture);
+                        if (code == 5 || code == 6) return true;
+                    }
+                    catch { }
+                }
+            }
+            return false;
+        }
+
+        private sealed class LockRetryResult<T>
+        {
+            public T Value;
+            public bool Success;
+            public int RetryCount;
+            public string FailureReason;
+            public long ElapsedMs;
+        }
+
+        private static void WriteLockRetrySuccessLog(string opName, string sn, string wocode,
+            long elapsedMs, int retries)
+        {
+            long ok, exhausted;
+            GetDbLockCounters(out ok, out exhausted);
+            WriteErrorLog($"[追踪]锁等待成功-{opName}",
+                $"操作={opName}, 线程ID={Thread.CurrentThread.ManagedThreadId}, SN={sn ?? string.Empty}, 工单={wocode ?? string.Empty}, " +
+                $"耗时={elapsedMs}ms, 累计锁等待成功={ok}, 累计锁等待耗尽={exhausted}",
+                sn, wocode);
+        }
+
+        private static void WriteLockFailureLog(string opName, string sn, string wocode,
+            long elapsedMs, int retries, string reason, bool isLockExhausted)
+        {
+            long ok, exhausted;
+            GetDbLockCounters(out ok, out exhausted);
+            string tag = isLockExhausted
+                ? $"[数据库异常]锁等待耗尽-{opName}"
+                : $"[数据库异常]执行失败-{opName}";
+            WriteErrorLog(tag,
+                $"操作={opName}, 线程ID={Thread.CurrentThread.ManagedThreadId}, SN={sn ?? string.Empty}, 工单={wocode ?? string.Empty}, " +
+                $"耗时={elapsedMs}ms, 累计锁等待成功={ok}, 累计锁等待耗尽={exhausted}, 原因={reason}",
+                sn, wocode);
+        }
+
+        /// <summary>直连路径锁失败计数：与统一执行器共用耗尽计数与日志标签，每日统计不漏。</summary>
+        private static void NoteDirectLockFailure(string opName, string sn, string wocode, Exception ex)
+        {
+            if (!IsSqliteLockException(ex)) return;
+            Interlocked.Increment(ref _dbLockExhaustedCount);
+            WriteLockFailureLog(opName, sn, wocode, 0, 0, $"直连路径锁等待耗尽（设计2秒）: {ex.Message}", true);
+        }
+
+        /// <summary>
+        /// 统一锁等待执行器：单次等待设计 2 秒、不多轮重试，四家复审实测实际约 3.2 秒封顶
+        /// （此前多轮重试实际等 5.5~7.1 秒，主人 2026-12-28 定口径压缩到设计 2 秒）。
+        /// 重要实测（System.Data.SQLite 1.0.119）：连接串中的 Default Timeout 不会设置 busy_timeout，
+        /// 且连接池复用连接会把 busy_timeout 重置为 0，因此每次 Open 后必须显式执行 PRAGMA busy_timeout，
+        /// 并把命令 CommandTimeout 同步为同档整秒，两档位保持一致；实测忙等实际约 3.2 秒封顶。
+        /// 非锁异常不重试，直接返回 Success=false 并记录原因。
+        /// </summary>
+        private static LockRetryResult<T> ExecuteWithLockRetry<T>(
+            string connstring, string opName, string sn, string wocode,
+            Func<SQLiteConnection, int, T> execute)
+        {
+            var result = new LockRetryResult<T>();
+            var sw = Stopwatch.StartNew();
+            for (int attempt = 0; attempt < DbLockBusyMs.Length; attempt++)
+            {
+                int busyMs = DbLockBusyMs[attempt];
+                try
+                {
+                    using (var conn = new SQLiteConnection(connstring))
+                    {
+                        ApplyBusyTimeout(conn, busyMs);
+                        result.Value = execute(conn, busyMs);
+                        result.Success = true;
+                        result.RetryCount = attempt;
+                        sw.Stop();
+                        result.ElapsedMs = sw.ElapsedMilliseconds;
+                        if (attempt > 0)
+                        {
+                            Interlocked.Increment(ref _dbLockRetrySuccessCount);
+                            WriteLockRetrySuccessLog(opName, sn, wocode, result.ElapsedMs, attempt);
+                        }
+                        return result;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (!IsSqliteLockException(ex))
+                    {
+                        sw.Stop();
+                        result.RetryCount = attempt;
+                        result.ElapsedMs = sw.ElapsedMilliseconds;
+                        result.FailureReason = $"非锁异常: {ex.GetType().Name}: {ex.Message}";
+                        WriteLockFailureLog(opName, sn, wocode, result.ElapsedMs, attempt, result.FailureReason, false);
+                        return result;
+                    }
+
+                    if (attempt == DbLockBusyMs.Length - 1)
+                    {
+                        sw.Stop();
+                        result.RetryCount = attempt;
+                        result.ElapsedMs = sw.ElapsedMilliseconds;
+                        result.FailureReason = $"数据库锁等待耗尽（设计2秒）: {ex.Message}";
+                        Interlocked.Increment(ref _dbLockExhaustedCount);
+                        WriteLockFailureLog(opName, sn, wocode, result.ElapsedMs, attempt, result.FailureReason, true);
+                        return result;
+                    }
+
+                    result.RetryCount = attempt + 1;
+                }
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// 打开连接并显式施加 PRAGMA busy_timeout（默认 2000ms）。
+        /// System.Data.SQLite 1.0.119 不会从连接串 Default Timeout 设置 busy_timeout，
+        /// 且连接池复用会把 busy_timeout 归零，故每次 Open 后必须单独执行 PRAGMA。
+        /// </summary>
+        private static void ApplyBusyTimeout(SQLiteConnection conn, int busyTimeoutMs = DbBusyTimeoutMs)
+        {
+            conn.Open();
+            using (var pragma = new SQLiteCommand($"PRAGMA busy_timeout={busyTimeoutMs}", conn))
+                pragma.ExecuteNonQuery();
+        }
+
+        /// <summary>读取并区分「查到 / 真没记录 / 查询失败」；读库撞锁单次等待设计2秒。</summary>
+        private static DbQueryState ReadByState(string sql, string connstring, string opName,
+            string sn, string wocode, out DataTable dt)
+        {
+            dt = null;
+            using (EnterConnectionGate(connstring))
+            {
+                var result = ExecuteWithLockRetry<DataTable>(connstring, opName, sn, wocode, (conn, busyMs) =>
+                {
+                    using (var oda = new SQLiteDataAdapter(sql, conn))
+                    {
+                        oda.SelectCommand.CommandTimeout = Math.Max(1, (busyMs + 999) / 1000);
+                        var table = new DataTable();
+                        oda.Fill(table);
+                        return table;
+                    }
+                });
+                if (!result.Success) return DbQueryState.QueryFailed;
+                dt = result.Value;
+                return dt != null && dt.Rows.Count > 0 ? DbQueryState.Found : DbQueryState.NoRows;
+            }
+        }
+
+        /// <summary>读取首行首列字符串并区分三态；不重试「真没记录」。</summary>
+        private static DbQueryState ReadStringByState(string sql, string connstring, string opName,
+            string sn, string wocode, out string value)
+        {
+            value = null;
+            using (EnterConnectionGate(connstring))
+            {
+                var result = ExecuteWithLockRetry<string>(connstring, opName, sn, wocode, (conn, busyMs) =>
+                {
+                    using (var cmd = new SQLiteCommand(sql, conn))
+                    {
+                        cmd.CommandTimeout = Math.Max(1, (busyMs + 999) / 1000);
+                        using (var reader = cmd.ExecuteReader())
+                        {
+                            return reader.Read() ? Convert.ToString(reader.GetValue(0)) : null;
+                        }
+                    }
+                });
+                if (!result.Success) return DbQueryState.QueryFailed;
+                value = result.Value;
+                return value == null ? DbQueryState.NoRows : DbQueryState.Found;
+            }
+        }
+
+        #endregion
 
         /// <summary>
         /// UI层注入的日志回调：用于将SQLite相关提示输出到界面（例如调用主程序的 writeLog）。
@@ -355,57 +669,71 @@ namespace SQLITEDATABASE
         /// <returns>创建成功或已存在返回true，失败返回false</returns>
         public static bool CREATENEWLINE(string WOCODE, string PARTNOID, string SN, String STATIONCODE, string EQUIPMENTID, DateTime dt)
         {
-            Stopwatch swTotal = Stopwatch.StartNew(); // 总执行时间计时器
-            try
+            // 进程内按工单库串行；同线程嵌套 ClearTvResultPendingCommit 由 Monitor 可重入支持。
+            using (EnterWorkOrderGate(WOCODE))
             {
-                Stopwatch sw1 = Stopwatch.StartNew();
-                string _connstr = CheckDataBase(WOCODE, PARTNOID, SN);
-                sw1.Stop();
-                WritePerfLog("CHECKDATABASE", "CheckDataBase完成", sw1.ElapsedMilliseconds);
-
-                if (string.IsNullOrEmpty(_connstr))
+                Stopwatch swTotal = Stopwatch.StartNew(); // 总执行时间计时器
+                try
                 {
-                    WriteErrorLog("[追踪]CREATENEWLINE-连接串为空",
-                        "CheckDataBase返回空字符串，无法继续",
+                    Stopwatch sw1 = Stopwatch.StartNew();
+                    string _connstr = CheckDataBase(WOCODE, PARTNOID, SN);
+                    sw1.Stop();
+                    WritePerfLog("CHECKDATABASE", "CheckDataBase完成", sw1.ElapsedMilliseconds);
+
+                    if (string.IsNullOrEmpty(_connstr))
+                    {
+                        WriteErrorLog("[追踪]CREATENEWLINE-连接串为空",
+                            "CheckDataBase返回空字符串，无法继续",
+                            SN, WOCODE);
+                        return false;
+                    }
+
+                    // 只有同站最新的未判定占位行允许去重。已判定的行保存历史隔离证据，重扫必须另起一轮。
+                    // INSERT ... WHERE NOT EXISTS 是幂等 SQL；锁等待后同一条语句不会产生重复行。
+                    const string sql = @"INSERT INTO BusbarCompressionData(PARTNOID,WOCODE,SN,EQUIPMENTID,STATIONCODE,DATETIME)
+                        SELECT @part,@wo,@sn,@machine,@station,@stamp
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM BusbarCompressionData
+                            WHERE ID=(SELECT MAX(ID) FROM BusbarCompressionData WHERE SN=@sn)
+                              AND PARTNOID=@part AND WOCODE=@wo AND EQUIPMENTID=@machine AND STATIONCODE=@station
+                              AND DATETIME BETWEEN @start AND @stamp
+                              AND RISK_LEVEL IS NULL AND FAILURE_CODE IS NULL AND FAILURE_NAME IS NULL
+                              AND (TVInfo IS NULL OR TRIM(TVInfo)=''))";
+                    var result = ExecuteWithLockRetry(_connstr, "CREATENEWLINE", SN, WOCODE, (connection, busyMs) =>
+                    {
+                        using (var cmd = new SQLiteCommand(sql, connection))
+                        {
+                            cmd.CommandTimeout = Math.Max(1, busyMs / 1000);
+                            cmd.Parameters.AddWithValue("@part", PARTNOID);
+                            cmd.Parameters.AddWithValue("@wo", WOCODE);
+                            cmd.Parameters.AddWithValue("@sn", SN);
+                            cmd.Parameters.AddWithValue("@machine", EQUIPMENTID);
+                            cmd.Parameters.AddWithValue("@station", STATIONCODE);
+                            cmd.Parameters.AddWithValue("@stamp", dt.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
+                            cmd.Parameters.AddWithValue("@start", dt.AddSeconds(-10).ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
+                            int inserted = cmd.ExecuteNonQuery();
+                            // 新扫码建行即进入新一轮；清除上一轮未处理的「已测待落库」状态，防止跨轮误触发。
+                            // 该调用与 CREATENEWLINE 同线程同库，串行锁可重入，不会自死锁。
+                            if (inserted > 0) ClearTvResultPendingCommit(WOCODE, PARTNOID, SN);
+                            return inserted;
+                        }
+                    });
+                    if (result.Success) return true;
+
+                    WriteErrorLog("[数据库异常]CREATENEWLINE-创建记录失败",
+                        $"创建新记录失败；操作=CREATENEWLINE, 线程ID={Thread.CurrentThread.ManagedThreadId}, " +
+                        $"耗时={swTotal.ElapsedMilliseconds}ms, 本次重试={result.RetryCount}次, 原因={result.FailureReason}",
                         SN, WOCODE);
                     return false;
                 }
-
-                // 只有同站最新的未判定占位行允许去重。已判定的行保存历史隔离证据，重扫必须另起一轮。
-                const string sql = @"INSERT INTO BusbarCompressionData(PARTNOID,WOCODE,SN,EQUIPMENTID,STATIONCODE,DATETIME)
-                    SELECT @part,@wo,@sn,@machine,@station,@stamp
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM BusbarCompressionData
-                        WHERE ID=(SELECT MAX(ID) FROM BusbarCompressionData WHERE SN=@sn)
-                          AND PARTNOID=@part AND WOCODE=@wo AND EQUIPMENTID=@machine AND STATIONCODE=@station
-                          AND DATETIME BETWEEN @start AND @stamp
-                          AND RISK_LEVEL IS NULL AND FAILURE_CODE IS NULL AND FAILURE_NAME IS NULL
-                          AND (TVInfo IS NULL OR TRIM(TVInfo)=''))";
-                using (var connection = new SQLiteConnection(_connstr))
-                using (var cmd = new SQLiteCommand(sql, connection))
+                catch (Exception ex)
                 {
-                    connection.Open();
-                    cmd.CommandTimeout = 3;
-                    cmd.Parameters.AddWithValue("@part", PARTNOID);
-                    cmd.Parameters.AddWithValue("@wo", WOCODE);
-                    cmd.Parameters.AddWithValue("@sn", SN);
-                    cmd.Parameters.AddWithValue("@machine", EQUIPMENTID);
-                    cmd.Parameters.AddWithValue("@station", STATIONCODE);
-                    cmd.Parameters.AddWithValue("@stamp", dt.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
-                    cmd.Parameters.AddWithValue("@start", dt.AddSeconds(-10).ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
-                    int inserted = cmd.ExecuteNonQuery();
-                    // 新扫码建行即进入新一轮；清除上一轮未处理的「已测待落库」状态，防止跨轮误触发。
-                    if (inserted > 0) ClearTvResultPendingCommit(WOCODE, PARTNOID, SN);
-                    return true;
+                    WriteErrorLog("[数据库异常]CREATENEWLINE-创建记录失败",
+                        $"创建新记录时发生异常: {ex.Message}, 耗时={swTotal.ElapsedMilliseconds}ms",
+                        SN, WOCODE);
                 }
+                return false;
             }
-            catch (Exception ex)
-            {
-                WriteErrorLog("[数据库异常]CREATENEWLINE-创建记录失败",
-                    $"创建新记录时发生异常: {ex.Message}, 堆栈: {ex.StackTrace}",
-                    SN, WOCODE);
-            }
-            return false;
         }
 
         /// <summary>
@@ -453,6 +781,8 @@ namespace SQLITEDATABASE
         public static EntryDecision CheckAndCountEntry(string WOCODE, string PARTNOID, string SN,
             string processScope, int maxEntryCount, out int entryCount)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             entryCount = 0;
             // 已建账工单的入口只允许打开既有库，防止缺失的历史库被空模板替代。
             if (!File.Exists(Path.Combine(Environment.CurrentDirectory, "数据库", WOCODE + ".db")))
@@ -465,12 +795,13 @@ namespace SQLITEDATABASE
             string step = "打开工单库并获取事务锁";
             try
             {
-                using (var db = new SQLiteConnection(cs + ";Default Timeout=3"))
+                using (var db = new SQLiteConnection(cs))
                 {
-                    db.Open();
+                    ApplyBusyTimeout(db);
                     using (var tx = db.BeginTransaction())
                     using (var cmd = db.CreateCommand())
                     {
+                        cmd.CommandTimeout = 2;
                         cmd.Transaction = tx;
                         cmd.Parameters.AddWithValue("@sn", SN);
                         step = "查询历史NG2";
@@ -504,8 +835,10 @@ namespace SQLITEDATABASE
             catch (Exception ex)
             {
                 entryCount = 0;
+                NoteDirectLockFailure("CheckAndCountEntry", SN, WOCODE, ex);
                 WriteErrorLog("[数据库异常]入口核验失败", $"类别={processScope}, 步骤={step}, 异常={ex.Message}", SN, WOCODE);
                 return EntryDecision.Unavailable;
+            }
             }
         }
 
@@ -536,6 +869,8 @@ namespace SQLITEDATABASE
         /// <returns>只读查询状态，见 <see cref="HistoricalNg2LookupState"/>。</returns>
         public static HistoricalNg2LookupState QueryHistoricalNg2ReadOnly(string WOCODE, string SN, out string errorReason)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             errorReason = string.Empty;
             string wo = (WOCODE ?? string.Empty).Trim();
             string sn = (SN ?? string.Empty).Trim();
@@ -561,12 +896,13 @@ namespace SQLITEDATABASE
             {
                 // Read Only=True + FailIfMissing=True 从连接层禁止写，也不会因并发移走文件而新建空库。
                 // Pooling=false 避免旧只读句柄被复用给同路径被替换后的库文件。
-                string cs = $"Data Source={dbPath};Read Only=True;FailIfMissing=True;Pooling=false;Default Timeout=3";
+                string cs = BuildWorkOrderConnectionString(dbPath, true);
                 using (var db = new SQLiteConnection(cs))
                 {
-                    db.Open();
+                    ApplyBusyTimeout(db);
                     using (var cmd = db.CreateCommand())
                     {
+                        cmd.CommandTimeout = 2;
                         cmd.CommandText = RiskLookupSql;
                         cmd.Parameters.AddWithValue("@sn", sn);
                         return cmd.ExecuteScalar() != null
@@ -577,8 +913,10 @@ namespace SQLITEDATABASE
             }
             catch (Exception ex)
             {
+                NoteDirectLockFailure("QueryHistoricalNg2ReadOnly", sn, wo, ex);
                 errorReason = ex.Message.Replace("\r", " ").Replace("\n", " ").Trim();
                 return HistoricalNg2LookupState.QueryError;
+            }
             }
         }
 
@@ -594,34 +932,82 @@ namespace SQLITEDATABASE
         /// <param name="TakePhoto1">拍照是否成功（true=成功，false=超时或失败）</param>
         public static bool UpdateTakePhoto1(string WOCODE, string PARTNOID, string SN, bool TakePhoto1)
         {
-            try
+            using (EnterWorkOrderGate(WOCODE))
             {
-                string _connstr = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
-
-                if (string.IsNullOrEmpty(_connstr))
+                var sw = Stopwatch.StartNew();
+                try
                 {
-                    WriteErrorLog("[追踪]UpdateTakePhoto1-连接串为空", "CheckDataBase返回空", SN, WOCODE);
+                    string _connstr = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
+
+                    if (string.IsNullOrEmpty(_connstr))
+                    {
+                        WriteErrorLog("[追踪]UpdateTakePhoto1-连接串为空", "CheckDataBase返回空", SN, WOCODE);
+                        return false;
+                    }
+
+                    // 前检回调只补本轮拍照证据，UPDATE 幂等；撞锁单次等待设计2秒。
+                    string sql = $@"UPDATE BusbarCompressionData SET TAKEPHOTO1=@photo
+                        WHERE ID=(SELECT MAX(ID) FROM BusbarCompressionData WHERE SN=@sn AND {NonIrTvInfoCondition})
+                        AND RISK_LEVEL IS NULL AND FAILURE_CODE IS NULL AND FAILURE_NAME IS NULL";
+                    var result = ExecuteWithLockRetry(_connstr, "UpdateTakePhoto1", SN, WOCODE, (db, busyMs) =>
+                    {
+                        using (var command = new SQLiteCommand(sql, db))
+                        {
+                            command.CommandTimeout = Math.Max(1, (busyMs + 999) / 1000);
+                            command.Parameters.AddWithValue("@photo", TakePhoto1 ? 1 : 0);
+                            command.Parameters.AddWithValue("@sn", SN);
+                            return command.ExecuteNonQuery() == 1;
+                        }
+                    });
+                    if (result.Success) return result.Value;
+
+                    WriteErrorLog("[数据库异常]UpdateTakePhoto1失败",
+                        $"操作=UpdateTakePhoto1, 线程ID={Thread.CurrentThread.ManagedThreadId}, 拍照回图={TakePhoto1}, " +
+                        $"耗时={sw.ElapsedMilliseconds}ms, 本次重试={result.RetryCount}次, 原因={result.FailureReason}",
+                        SN, WOCODE);
                     return false;
                 }
-
-                // 前检回调只补本轮拍照证据。限时等待短锁，防止重复长超时占用 PLC 握手。
-                string sql = $@"UPDATE BusbarCompressionData SET TAKEPHOTO1=@photo
-                    WHERE ID=(SELECT MAX(ID) FROM BusbarCompressionData WHERE SN=@sn AND {NonIrTvInfoCondition})
-                    AND RISK_LEVEL IS NULL AND FAILURE_CODE IS NULL AND FAILURE_NAME IS NULL";
-                using (var db = new SQLiteConnection(_connstr + ";Default Timeout=3"))
-                using (var command = new SQLiteCommand(sql, db))
+                catch (Exception ex)
                 {
-                    db.Open();
-                    command.Parameters.AddWithValue("@photo", TakePhoto1 ? 1 : 0);
-                    command.Parameters.AddWithValue("@sn", SN);
-                    return command.ExecuteNonQuery() == 1;
+                    WriteErrorLog("[数据库异常]UpdateTakePhoto1失败", $"异常: {ex.Message}, 耗时={sw.ElapsedMilliseconds}ms", SN, WOCODE);
                 }
+                return false;
             }
-            catch (Exception ex)
+        }
+
+        /// <summary>
+        /// 拍照留底写库失败后的「重试写库 + 回读」兜底：区分空（拍照结果未知）、明确 0（拍照不良）、明确 1（拍照合格）。
+        /// 仅在 captured 已由相机实际给出结果时调用，绝不凭猜测写入 TAKEPHOTO1。
+        /// </summary>
+        /// <returns>回读后的三态拍照结果；空表示写库/回读仍未成功，拍照结果未知。</returns>
+        public static bool? RetryUpdateTakePhoto1AndVerify(string WOCODE, string PARTNOID, string SN, bool captured)
+        {
+            using (EnterWorkOrderGate(WOCODE))
             {
-                WriteErrorLog("[数据库异常]UpdateTakePhoto1失败", $"异常: {ex.Message}", SN, WOCODE);
+                bool written = UpdateTakePhoto1(WOCODE, PARTNOID, SN, captured);
+                string connstr = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
+                if (string.IsNullOrEmpty(connstr))
+                {
+                    WriteErrorLog("[数据库异常]TAKEPHOTO1回读失败", "工单库连接串为空，拍照结果未知", SN, WOCODE);
+                    return null;
+                }
+                string sql = $"SELECT TAKEPHOTO1 FROM BusbarCompressionData WHERE ID=(SELECT MAX(ID) FROM BusbarCompressionData WHERE sn='{EscapeSqlLiteral(SN)}' AND {NonIrTvInfoCondition})";
+                string raw;
+                DbQueryState state = ReadStringByState(sql, connstr, "TAKEPHOTO1回读", SN, WOCODE, out raw);
+                if (state == DbQueryState.QueryFailed)
+                {
+                    WriteErrorLog("[数据库异常]TAKEPHOTO1回读失败", "查询失败（非拍照不良），拍照结果未知", SN, WOCODE);
+                    return null;
+                }
+                if (state == DbQueryState.NoRows || string.IsNullOrWhiteSpace(raw))
+                {
+                    WriteErrorLog("[数据缺失]TAKEPHOTO1回读为空", $"重试写库结果={written}，TAKEPHOTO1为空，拍照结果未知（非拍照不良）", SN, WOCODE);
+                    return null;
+                }
+                bool? parsed = ParseNullableBool(raw);
+                WriteErrorLog("[追踪]TAKEPHOTO1回读完成", $"重试写库结果={written}，TAKEPHOTO1原始值=[{raw}]，三态={(parsed.HasValue ? (parsed.Value ? "拍照合格" : "拍照不良") : "拍照结果未知")}", SN, WOCODE);
+                return parsed;
             }
-            return false;
         }
 
         /// <summary>
@@ -817,6 +1203,8 @@ namespace SQLITEDATABASE
         /// <param name="PressureResult">压力测试是否合格</param>
         public static bool UpdatePressure(string WOCODE, string PARTNOID, string SN, float AveragePressure, float MaxPressure, float MinPressure, bool PressureResult)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             try
             {
                 string _connstr = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
@@ -836,6 +1224,7 @@ namespace SQLITEDATABASE
                 WriteErrorLog("[数据库异常]UpdatePressure失败", $"异常: {ex.Message}", SN, WOCODE);
             }
             return false;
+            }
         }
 
         /// <summary>
@@ -852,6 +1241,8 @@ namespace SQLITEDATABASE
         /// <returns>至少一条电测行或兼容占位行写入成功时返回 true。</returns>
         public static bool UpdatePressureForElectricalRows(string WOCODE, string PARTNOID, string SN, float AveragePressure, float MaxPressure, float MinPressure, bool PressureResult)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             try
             {
                 string _connstr = CheckDataBase(WOCODE, PARTNOID, SN);
@@ -878,6 +1269,7 @@ namespace SQLITEDATABASE
                 WriteErrorLog("[数据库异常]UpdatePressureForElectricalRows失败", $"异常: {ex.Message}", SN, WOCODE);
             }
             return false;
+            }
         }
 
         /// <summary>
@@ -897,6 +1289,8 @@ namespace SQLITEDATABASE
         public static bool UpdatePressureForElectricalRowsByIds(string WOCODE, string PARTNOID, string SN, IEnumerable<long> recordIds,
             UInt32 AveragePressure, UInt32 MaxPressure, UInt32 MinPressure, bool PressureResult)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             try
             {
                 List<long> ids = (recordIds ?? Enumerable.Empty<long>()).Where(id => id > 0).Distinct().ToList();
@@ -928,6 +1322,7 @@ namespace SQLITEDATABASE
                 WriteErrorLog("[数据库异常]双Y压力写入失败", $"异常: {ex.Message}", SN, WOCODE);
                 return false;
             }
+            }
         }
 
         /// <summary>
@@ -948,6 +1343,8 @@ namespace SQLITEDATABASE
         public static bool UpdateTV(string WOCODE, string PARTNOID, string SN, float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID, float? dcStableMaxVoltage = null, string terminalStatus = null, string stationCode = null, string equipmentId = null,
             float? dcStableMaxCurrent = null, float? currentHighLimit = null, float? currentLowLimit = null)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             try
             {
                 string _connstr = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
@@ -1018,6 +1415,7 @@ namespace SQLITEDATABASE
                 WriteErrorLog("[数据库异常]UpdateTV失败", $"异常: {ex.Message}", SN, WOCODE);
             }
             return false;
+            }
         }
 
         /// <summary>
@@ -1061,6 +1459,8 @@ namespace SQLITEDATABASE
         /// </remarks>
         public static bool UpdateResOnly(string WOCODE, string PARTNOID, string SN, float RES)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             try
             {
                 string _connstr = CheckDataBase(WOCODE, PARTNOID, SN);
@@ -1081,6 +1481,7 @@ namespace SQLITEDATABASE
                 WriteErrorLog("[数据库异常]UpdateResOnly失败", $"异常: {ex.Message}", SN, WOCODE);
             }
             return false;
+            }
         }
 
         /// <summary>
@@ -1089,6 +1490,8 @@ namespace SQLITEDATABASE
         /// </summary>
         public static bool TryGetLatestRes(string WOCODE, string PARTNOID, string SN, out float res)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             res = -1;
             try
             {
@@ -1130,6 +1533,7 @@ namespace SQLITEDATABASE
             }
 
             return false;
+            }
         }
 
         /// <summary>
@@ -1155,8 +1559,11 @@ namespace SQLITEDATABASE
             float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID, float? dcStableMaxVoltage = null, string terminalStatus = null,
             float? dcStableMaxCurrent = null, float? currentHighLimit = null, float? currentLowLimit = null)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             return InsertElectricalTestRecord(WOCODE, PARTNOID, SN, STATIONCODE, EQUIPMENTID,
                 RES, MaxVoltage, TVResult, MaxCurrent, TVInfo, TVMeterID, "InsertTV_SecondTest", dcStableMaxVoltage, terminalStatus, dcStableMaxCurrent, currentHighLimit, currentLowLimit);
+            }
         }
 
         /// <summary>
@@ -1181,6 +1588,8 @@ namespace SQLITEDATABASE
         public static long InsertDualYTestAttempt(string WOCODE, string PARTNOID, string SN, string STATIONCODE, string EQUIPMENTID,
             float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID, DateTime testedAt, float? dcStableMaxVoltage = null)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             string connectionString = CheckDataBase(WOCODE, PARTNOID, SN);
             if (string.IsNullOrEmpty(connectionString))
             {
@@ -1197,7 +1606,7 @@ namespace SQLITEDATABASE
                 {
                     using (var connection = new SQLiteConnection(connectionString))
                     {
-                        connection.Open();
+                        ApplyBusyTimeout(connection);
                         using (var command = new SQLiteCommand(insertSql, connection))
                         {
                             command.Parameters.AddWithValue("@partNoId", PARTNOID ?? string.Empty);
@@ -1241,6 +1650,7 @@ namespace SQLITEDATABASE
             }
 
             return 0;
+            }
         }
 
         /// <summary>
@@ -1255,6 +1665,8 @@ namespace SQLITEDATABASE
             float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID, string source, float? dcStableMaxVoltage = null, string terminalStatus = null,
             float? dcStableMaxCurrent = null, float? currentHighLimit = null, float? currentLowLimit = null)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             try
             {
                 string _connstr = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
@@ -1298,6 +1710,7 @@ namespace SQLITEDATABASE
                 WriteErrorLog($"[数据库异常]{source}失败", $"异常: {ex.Message}", SN, WOCODE);
             }
             return false;
+            }
         }
 
         /// <summary>
@@ -1311,8 +1724,11 @@ namespace SQLITEDATABASE
         public static bool InsertIR_Test(string WOCODE, string PARTNOID, string SN, string STATIONCODE, string EQUIPMENTID,
             float RES, float MaxVoltage, bool TVResult, float MaxCurrent, string TVInfo, string TVMeterID)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             return InsertElectricalTestRecord(WOCODE, PARTNOID, SN, STATIONCODE, EQUIPMENTID,
                 RES, MaxVoltage, TVResult, MaxCurrent, TVInfo, TVMeterID, "InsertIR_Test");
+            }
         }
 
         /// <summary>
@@ -1325,6 +1741,8 @@ namespace SQLITEDATABASE
         /// <returns>按数据库 ID 升序排列的 ACW/DCW 过程数据快照。</returns>
         public static List<ElectricalTestProcessRow> GetElectricalTestProcessRows(string WOCODE, string PARTNOID, string SN)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             var result = new List<ElectricalTestProcessRow>();
             try
             {
@@ -1388,6 +1806,7 @@ namespace SQLITEDATABASE
             }
 
             return result;
+            }
         }
 
         /// <summary>
@@ -1401,6 +1820,8 @@ namespace SQLITEDATABASE
         /// <returns>按 SQLite ID 升序排列的全部测试尝试；目标为空或读取失败时返回空集合。</returns>
         public static List<ElectricalTestProcessRow> GetElectricalTestProcessRowsByIds(string WOCODE, string PARTNOID, string SN, IEnumerable<long> recordIds)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             var result = new List<ElectricalTestProcessRow>();
             try
             {
@@ -1461,6 +1882,7 @@ namespace SQLITEDATABASE
             }
 
             return result;
+            }
         }
 
         /// <summary>
@@ -1474,6 +1896,8 @@ namespace SQLITEDATABASE
         /// <returns>按数据库 ID 升序排列的 ACW/DCW/IR 最新过程数据快照；同一模式多次测试时只保留最新一条。</returns>
         public static List<ElectricalTestProcessRow> GetStandardElectricalTestProcessRows(string WOCODE, string PARTNOID, string SN)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             var result = new List<ElectricalTestProcessRow>();
             try
             {
@@ -1554,6 +1978,7 @@ namespace SQLITEDATABASE
             }
 
             return result;
+            }
         }
 
         /// <summary>
@@ -1567,6 +1992,8 @@ namespace SQLITEDATABASE
         /// <returns>找到记录时返回同SN最新非IR记录ID；数据库或记录不可用时返回 -1，调用方应停止MES过程上传。</returns>
         public static long GetLatestStandardAttemptRecordId(string WOCODE, string PARTNOID, string SN)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             try
             {
                 string connstring = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
@@ -1584,6 +2011,7 @@ namespace SQLITEDATABASE
                 WriteErrorLog("[数据库异常]GetLatestStandardAttemptRecordId失败", $"异常: {ex.Message}", SN, WOCODE);
                 return -1;
             }
+            }
         }
 
         /// <summary>
@@ -1598,6 +2026,8 @@ namespace SQLITEDATABASE
         /// <returns>本轮扫码行快照；行不存在或属于电测行时返回 null。</returns>
         public static NullableAttemptSnapshotRow GetStandardAttemptSnapshotRow(string WOCODE, string PARTNOID, string SN, long rowId)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             if (rowId <= 0 || string.IsNullOrWhiteSpace(SN)) return null;
             try
             {
@@ -1610,10 +2040,11 @@ namespace SQLITEDATABASE
                     + "FAILURE_CODE, RISK_LEVEL, FAILURE_NAME "
                     + "FROM BusbarCompressionData WHERE ID=@id AND SN=@sn";
                 DataTable dt;
-                using (var db = new SQLiteConnection(connstring + ";Default Timeout=3"))
+                using (var db = new SQLiteConnection(connstring))
                 using (var cmd = new SQLiteCommand(sql, db))
                 {
-                    db.Open();
+                    cmd.CommandTimeout = 2;
+                    ApplyBusyTimeout(db);
                     cmd.Parameters.AddWithValue("@id", rowId);
                     cmd.Parameters.AddWithValue("@sn", SN);
                     dt = new DataTable();
@@ -1667,8 +2098,10 @@ namespace SQLITEDATABASE
             }
             catch (Exception ex)
             {
+                NoteDirectLockFailure("GetStandardAttemptSnapshotRow", SN, WOCODE, ex);
                 WriteErrorLog("[数据库异常]GetStandardAttemptSnapshotRow失败", $"rowId={rowId}, 异常: {ex.Message}", SN, WOCODE);
                 return null;
+            }
             }
         }
 
@@ -1685,6 +2118,8 @@ namespace SQLITEDATABASE
         /// <returns>确实更新了目标行时返回 true。</returns>
         public static bool UpdateProcessTvInfoMarker(string WOCODE, string PARTNOID, string SN, long rowId, string marker)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             if (rowId <= 0 || string.IsNullOrWhiteSpace(marker) || string.IsNullOrWhiteSpace(SN)) return false;
             try
             {
@@ -1696,10 +2131,11 @@ namespace SQLITEDATABASE
                       AND (TVInfo IS NULL OR TRIM(TVInfo)='' OR TVInfo=@marker)
                       AND (TVInfo IS NULL OR (TVInfo NOT LIKE '[ACW]%' AND TVInfo NOT LIKE '[DCW]%'
                         AND TVInfo NOT LIKE '[IR]%' AND TVInfo NOT LIKE '[AOI]%'))";
-                using (var db = new SQLiteConnection(connstring + ";Default Timeout=3"))
+                using (var db = new SQLiteConnection(connstring))
                 using (var cmd = new SQLiteCommand(sql, db))
                 {
-                    db.Open();
+                    cmd.CommandTimeout = 2;
+                    ApplyBusyTimeout(db);
                     cmd.Parameters.AddWithValue("@marker", marker);
                     cmd.Parameters.AddWithValue("@id", rowId);
                     cmd.Parameters.AddWithValue("@sn", SN);
@@ -1708,8 +2144,10 @@ namespace SQLITEDATABASE
             }
             catch (Exception ex)
             {
+                NoteDirectLockFailure("UpdateProcessTvInfoMarker", SN, WOCODE, ex);
                 WriteErrorLog("[数据库异常]UpdateProcessTvInfoMarker失败", $"rowId={rowId}, 异常: {ex.Message}", SN, WOCODE);
                 return false;
+            }
             }
         }
 
@@ -1719,16 +2157,19 @@ namespace SQLITEDATABASE
         /// </summary>
         public static bool IsMesUploaded(string WOCODE, string PARTNOID, string SN, long rowId)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             if (rowId <= 0) return false;
             try
             {
                 string connstring = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
                 if (string.IsNullOrEmpty(connstring)) return false;
                 const string sql = "SELECT MES_UPLOADED FROM BusbarCompressionData WHERE ID=@id";
-                using (var db = new SQLiteConnection(connstring + ";Default Timeout=3"))
+                using (var db = new SQLiteConnection(connstring))
                 using (var cmd = new SQLiteCommand(sql, db))
                 {
-                    db.Open();
+                    cmd.CommandTimeout = 2;
+                    ApplyBusyTimeout(db);
                     cmd.Parameters.AddWithValue("@id", rowId);
                     object value = cmd.ExecuteScalar();
                     return value != null && value != DBNull.Value && Convert.ToString(value).Trim() == "1";
@@ -1736,24 +2177,29 @@ namespace SQLITEDATABASE
             }
             catch (Exception ex)
             {
+                NoteDirectLockFailure("IsMesUploaded", SN, WOCODE, ex);
                 WriteErrorLog("[追踪]IsMesUploaded失败", $"rowId={rowId}, 异常: {ex.Message}");
                 return false;
+            }
             }
         }
 
         /// <summary>按 rowId 标记本轮电测行已成功上传 MES；供重复 CHECK1 / MES 失败重试幂等判断。</summary>
         public static bool MarkMesUploaded(string WOCODE, string PARTNOID, string SN, long rowId)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             if (rowId <= 0 || string.IsNullOrWhiteSpace(SN)) return false;
             try
             {
                 string connstring = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
                 if (string.IsNullOrEmpty(connstring)) return false;
                 const string sql = "UPDATE BusbarCompressionData SET MES_UPLOADED=1 WHERE ID=@id AND SN=@sn";
-                using (var db = new SQLiteConnection(connstring + ";Default Timeout=3"))
+                using (var db = new SQLiteConnection(connstring))
                 using (var cmd = new SQLiteCommand(sql, db))
                 {
-                    db.Open();
+                    cmd.CommandTimeout = 2;
+                    ApplyBusyTimeout(db);
                     cmd.Parameters.AddWithValue("@id", rowId);
                     cmd.Parameters.AddWithValue("@sn", SN);
                     return cmd.ExecuteNonQuery() == 1;
@@ -1761,8 +2207,10 @@ namespace SQLITEDATABASE
             }
             catch (Exception ex)
             {
+                NoteDirectLockFailure("MarkMesUploaded", SN, WOCODE, ex);
                 WriteErrorLog("[告警]MarkMesUploaded失败", $"rowId={rowId}, 异常: {ex.Message}", SN, WOCODE);
                 return false;
+            }
             }
         }
 
@@ -1777,6 +2225,8 @@ namespace SQLITEDATABASE
         /// <returns>清空成功返回 true。</returns>
         public static bool ClearInterceptedAttemptMeasuredValues(string WOCODE, string PARTNOID, string SN, long rowId)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             if (rowId <= 0 || string.IsNullOrWhiteSpace(SN)) return false;
             try
             {
@@ -1786,10 +2236,11 @@ namespace SQLITEDATABASE
                 const string sql = @"UPDATE BusbarCompressionData
                     SET RES=NULL, PRESSURE_MAX=NULL, PRESSURE_AVERAGE=NULL, PRESSURE_MIN=NULL, PRESSURE_RESULT=NULL
                     WHERE ID=@id AND SN=@sn AND FAILURE_CODE='RETEST_LIMIT'";
-                using (var db = new SQLiteConnection(connstring + ";Default Timeout=3"))
+                using (var db = new SQLiteConnection(connstring))
                 using (var cmd = new SQLiteCommand(sql, db))
                 {
-                    db.Open();
+                    cmd.CommandTimeout = 2;
+                    ApplyBusyTimeout(db);
                     cmd.Parameters.AddWithValue("@id", rowId);
                     cmd.Parameters.AddWithValue("@sn", SN);
                     return cmd.ExecuteNonQuery() == 1;
@@ -1797,8 +2248,10 @@ namespace SQLITEDATABASE
             }
             catch (Exception ex)
             {
+                NoteDirectLockFailure("ClearInterceptedAttemptMeasuredValues", SN, WOCODE, ex);
                 WriteErrorLog("[数据库异常]ClearInterceptedAttemptMeasuredValues失败", $"rowId={rowId}, 异常: {ex.Message}", SN, WOCODE);
                 return false;
+            }
             }
         }
 
@@ -1811,6 +2264,8 @@ namespace SQLITEDATABASE
         /// <returns>是否为双测模式</returns>
         public static bool IsDualTestMode(string WOCODE, string PARTNOID, string SN)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             try
             {
                 string _connstr = CheckDataBase(WOCODE, PARTNOID, SN);
@@ -1837,6 +2292,7 @@ namespace SQLITEDATABASE
                 WriteErrorLog("[数据库异常]IsDualTestMode检查失败", $"异常: {ex.Message}", SN, WOCODE);
             }
             return false;
+            }
         }
 
         /// <summary>
@@ -1851,6 +2307,8 @@ namespace SQLITEDATABASE
         /// <returns>综合结果：0=全部合格，2=耐压不合格</returns>
         public static int GetDualTestResult(string WOCODE, string PARTNOID, string SN, out bool acwResult, out bool dcwResult)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             acwResult = false;
             dcwResult = false;
 
@@ -1893,6 +2351,7 @@ namespace SQLITEDATABASE
                 WriteErrorLog("[数据库异常]GetDualTestResult失败", $"异常: {ex.Message}", SN, WOCODE);
                 return 2;
             }
+            }
         }
 
         /// <summary>
@@ -1900,6 +2359,8 @@ namespace SQLITEDATABASE
         /// </summary>
         public static bool IsMultiTestMode(string WOCODE, string PARTNOID, string SN)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             try
             {
                 string _connstr = CheckDataBase(WOCODE, PARTNOID, SN);
@@ -1928,6 +2389,7 @@ namespace SQLITEDATABASE
                 WriteErrorLog("[数据库异常]IsMultiTestMode检查失败", $"异常: {ex.Message}", SN, WOCODE);
                 return false;
             }
+            }
         }
 
         /// <summary>
@@ -1938,6 +2400,8 @@ namespace SQLITEDATABASE
         public static int GetMultiTestResult(string WOCODE, string PARTNOID, string SN,
             out bool acwResult, out bool dcwResult, out bool irResult)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             acwResult = false;
             dcwResult = false;
             irResult = false;
@@ -1991,6 +2455,7 @@ namespace SQLITEDATABASE
                 WriteErrorLog("[数据库异常]GetMultiTestResult失败", $"异常: {ex.Message}", SN, WOCODE);
                 return 2;
             }
+            }
         }
 
         /// <summary>
@@ -2005,6 +2470,8 @@ namespace SQLITEDATABASE
         /// <returns>0 表示所有期望模式已形成有效合格结果；2 表示存在缺失、未完成或仪器判定不合格。</returns>
         private static int GetExpectedElectricalTestResult(string WOCODE, string PARTNOID, string SN, IList<string> expectedModes)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             if (expectedModes == null || expectedModes.Count == 0)
             {
                 WriteErrorLog("[电测判定]CHECK1-期望模式为空",
@@ -2056,6 +2523,7 @@ namespace SQLITEDATABASE
             }
 
             return 0;
+            }
         }
 
         /// <summary>
@@ -2103,6 +2571,8 @@ namespace SQLITEDATABASE
         /// <returns>true 表示 SQL 更新影响了目标行；false 表示连接失败、目标行不存在或执行异常。</returns>
         public static bool UpdateTakePhoto2(string WOCODE, string PARTNOID, string SN, bool TakePhoto2)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             try
             {
                 string _connstr = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
@@ -2146,6 +2616,7 @@ namespace SQLITEDATABASE
                 WriteErrorLog("[数据库异常]UpdateTakePhoto2失败", $"异常: {ex.Message}", SN, WOCODE);
             }
             return false;
+            }
         }
         /// <summary>
         /// 检查并准备数据库连接字符串
@@ -2157,7 +2628,10 @@ namespace SQLITEDATABASE
         /// <returns>返回数据库连接字符串，失败返回空字符串</returns>
         public static string CheckDataBase(string WOCODE, string PARTNOID, string SN)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             return PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, true);
+            }
         }
 
         /// <summary>在制产品只打开原库，防止缺失历史隔离和次数记录时生成空库。</summary>
@@ -2168,6 +2642,8 @@ namespace SQLITEDATABASE
         /// <returns>工单连接串，缺库或打开异常时为空。</returns>
         private static string PrepareWorkOrderDatabase(string WOCODE, string PARTNOID, string SN, bool allowCreate)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             try
             {
                 string defaultdb = $"{Environment.CurrentDirectory}\\数据库\\default.db";
@@ -2191,7 +2667,10 @@ namespace SQLITEDATABASE
                         }
                         if (!File.Exists(defaultdb))
                         {
-                            UiLog?.Invoke($"模板数据库不存在请复制文件到目录: {defaultdb}");
+                            // 硬规矩 3：持锁期间禁止调用界面 Dispatcher（UiLog 最终走 writeLog -> Dispatcher），
+                            // 推迟到锁释放后的线程池执行，锁内只写独立错误日志。
+                            string uiNotice = $"模板数据库不存在请复制文件到目录: {defaultdb}";
+                            ThreadPool.QueueUserWorkItem(_ => { try { UiLog?.Invoke(uiNotice); } catch { } });
                             WriteErrorLog("[数据库异常]CheckDataBase-模板缺失", $"模板数据库不存在: {defaultdb}，无法创建工单数据库", SN, WOCODE);
                             return string.Empty;
                         }
@@ -2199,7 +2678,7 @@ namespace SQLITEDATABASE
                         lock (_schemaReadyPaths) { _schemaReadyPaths.Remove(db); }
                         WriteErrorLog("[数据库信息]CheckDataBase-新建数据库", $"从模板创建新数据库: {db}", SN, WOCODE);
                     }
-                    string connectionString = $"Data Source={db};Pooling=true;FailIfMissing=true";
+                    string connectionString = BuildWorkOrderConnectionString(db);
                     EnsureSchemaColumns(connectionString, db);
                     return connectionString;
                 }
@@ -2211,6 +2690,7 @@ namespace SQLITEDATABASE
             }
 
             return string.Empty;
+            }
         }
 
         /// <summary>已确认完成风险等级列迁移的库文件路径（进程内缓存，同一库只做一次 PRAGMA）。</summary>
@@ -2232,11 +2712,11 @@ namespace SQLITEDATABASE
 
             try
             {
-                using (var connection = new SQLiteConnection(connectionString + ";Default Timeout=3"))
+                using (var connection = new SQLiteConnection(connectionString))
                 {
-                    connection.Open();
+                    ApplyBusyTimeout(connection);
                     var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    using (var command = new SQLiteCommand("PRAGMA table_info(BusbarCompressionData)", connection))
+                    using (var command = new SQLiteCommand("PRAGMA table_info(BusbarCompressionData)", connection) { CommandTimeout = 2 })
                     using (var reader = command.ExecuteReader())
                     {
                         while (reader.Read()) existing.Add(Convert.ToString(reader["name"]));
@@ -2254,7 +2734,7 @@ namespace SQLITEDATABASE
                     AddColumnIfMissing(connection, existing, "RETEST_SEQ", "INTEGER NULL");
                     AddColumnIfMissing(connection, existing, "MES_UPLOADED", "INTEGER NULL");
                     // 同 SN 最新行及历史隔离检查共用索引，工单增长时避免每个入口扫描全表。
-                    using (var index = new SQLiteCommand("CREATE INDEX IF NOT EXISTS IX_Busbar_SN_ID ON BusbarCompressionData(SN,ID)", connection))
+                    using (var index = new SQLiteCommand("CREATE INDEX IF NOT EXISTS IX_Busbar_SN_ID ON BusbarCompressionData(SN,ID)", connection) { CommandTimeout = 2 })
                         index.ExecuteNonQuery();
                 }
 
@@ -2262,6 +2742,7 @@ namespace SQLITEDATABASE
             }
             catch (Exception ex)
             {
+                NoteDirectLockFailure("EnsureSchemaColumns", "", "", ex);
                 WriteErrorLog("[数据库异常]EnsureSchemaColumns失败", $"异常: {ex.Message}，库={dbPath}", "", "");
                 throw;
             }
@@ -2276,7 +2757,7 @@ namespace SQLITEDATABASE
         {
             if (existing.Contains(columnName)) return;
             string sql = $"ALTER TABLE BusbarCompressionData ADD COLUMN {columnName} {columnType}";
-            using (var command = new SQLiteCommand(sql, connection)) command.ExecuteNonQuery();
+            using (var command = new SQLiteCommand(sql, connection) { CommandTimeout = 2 }) command.ExecuteNonQuery();
             existing.Add(columnName);
             WriteErrorLog("[数据库迁移]新增列", sql, "", "");
         }
@@ -2374,6 +2855,8 @@ namespace SQLITEDATABASE
         public static int Check1(string WOCODE, string PARTNOID, string SN, float resMax = 50, bool aoiOnlyMode = false, bool tvOnlyMode = false,
             IEnumerable<string> expectedElectricalModes = null)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             try
             {
                 string _connstr = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
@@ -2390,13 +2873,24 @@ namespace SQLITEDATABASE
                 if (!string.IsNullOrEmpty(_connstr))
                 {
                     string sql = $"SELECT ID, SN, TAKEPHOTO1, RES, TVMAXVOLTAGE, TVRESULT, PRESSURE_RESULT FROM BusbarCompressionData  where ID=(SELECT max(ID)  FROM BusbarCompressionData WHERE sn='{SN}' AND {NonIrTvInfoCondition})";
-                    DataTable dt = Read(sql, _connstr);
-                    
-                    if (dt == null || dt.Rows.Count <= 0)
+                    DataTable dt;
+                    DbQueryState queryState = ReadByState(sql, _connstr, "CHECK1-判定读取", SN, WOCODE, out dt);
+
+                    if (queryState == DbQueryState.QueryFailed)
                     {
-                        // 【系统异常】数据不存在
+                        // 查询失败（locked/busy 退避等待耗尽），与「记录不存在」严格分开；
+                        // 保持现有 NG1 判定与上传报工行为，仅把日志原因写清是查询失败。
+                        WriteErrorLog("[数据库异常]CHECK1-查询失败",
+                            $"判定读取查询失败（非记录不存在），保持现有NG1口径，返回值={(tvOnlyMode ? 2 : 1)}，SQL=[{sql}]",
+                            SN, WOCODE);
+                        return tvOnlyMode ? 2 : 1;
+                    }
+
+                    if (queryState == DbQueryState.NoRows)
+                    {
+                        // 真没记录（未扫码/绕站）：立即按现有口径走，不重试。
                         WriteErrorLog("[数据缺失]CHECK1-记录不存在",
-                            $"产品数据不存在，可能未扫码进站或数据库记录丢失，SQL=[{sql}]，返回值=1",
+                            $"产品数据不存在（真没记录，未重试），可能未扫码进站或绕站，SQL=[{sql}]，返回值={(tvOnlyMode ? 2 : 1)}",
                             SN, WOCODE);
                         return tvOnlyMode ? 2 : 1;
                     }
@@ -2405,7 +2899,7 @@ namespace SQLITEDATABASE
                     {
                         // 记录查询到的记录详情
                         string recordId = dt.Rows[0]["SN"]?.ToString() ?? "未知";
-                        string dbPath = _connstr.Replace("Data Source=", "").Replace(";Pooling=true;FailIfMissing=true", "");
+                        string dbPath = GetDbPathFromConnectionString(_connstr);
                         WriteErrorLog("[调试信息]CHECK1-查询记录详情",
                             $"数据库文件={dbPath}, readId={dt.Rows[0]["ID"]?.ToString()}, SN={recordId}, TAKEPHOTO1原始值=[{dt.Rows[0]["TAKEPHOTO1"]?.ToString()}], RES=[{dt.Rows[0]["RES"]?.ToString()}], TVRESULT=[{dt.Rows[0]["TVRESULT"]?.ToString()}]",
                             SN, WOCODE);
@@ -2416,11 +2910,17 @@ namespace SQLITEDATABASE
                             bool _takephoto1 = false;
                             string s_takephoto1 = dt.Rows[0]["TAKEPHOTO1"]?.ToString();
 
-                            // 增加空值检查，区分"数据缺失"和"解析失败"
+                            // TAKEPHOTO1 为空（拍照结果未知）与明确为 0（拍照不良）分开记录。
+                            // 空时先回读一次（带锁等待），仍空保持现有 NG1，但日志注明"拍照结果未知"而非"拍照不良"。
                             if (string.IsNullOrWhiteSpace(s_takephoto1))
                             {
-                                 WriteErrorLog("[数据缺失]CHECK1-字段为空-TAKEPHOTO1",
-                                    $"TAKEPHOTO1字段为空，可能是UpdateTakePhoto1执行失败，返回值=1",
+                                DataTable refresh;
+                                DbQueryState refreshState = ReadByState(sql, _connstr, "CHECK1-TAKEPHOTO1回读", SN, WOCODE, out refresh);
+                                string refreshedRaw = refreshState == DbQueryState.Found
+                                    ? Convert.ToString(refresh.Rows[0]["TAKEPHOTO1"])
+                                    : s_takephoto1;
+                                WriteErrorLog("[数据缺失]CHECK1-TAKEPHOTO1为空-拍照结果未知",
+                                    $"TAKEPHOTO1字段为空（拍照结果未知，非拍照不良；可能UpdateTakePhoto1写库失败），回读状态={refreshState}，回读原始值=[{refreshedRaw}]，保持现有NG1口径，返回值=1",
                                     SN, WOCODE);
                                 return 1;
                             }
@@ -2605,6 +3105,7 @@ namespace SQLITEDATABASE
             }
 
             return tvOnlyMode ? 2 : 1;
+            }
         }
 
         /// <summary>
@@ -2612,7 +3113,10 @@ namespace SQLITEDATABASE
         /// </summary>
         public static int CheckElectricalOnly(string WOCODE, string PARTNOID, string SN, float resMax = 50)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             return Check1(WOCODE, PARTNOID, SN, resMax, aoiOnlyMode: false, tvOnlyMode: true);
+            }
         }
 
         /// <summary>
@@ -2630,6 +3134,8 @@ namespace SQLITEDATABASE
         public static int CheckElectricalOnlyDualTest(string WOCODE, string PARTNOID, string SN, float resMax = 50,
             bool requireAcw = true, bool requireDcw = true, IEnumerable<long> recordIds = null)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             if (!requireAcw && !requireDcw)
             {
                 requireAcw = true;
@@ -2680,6 +3186,7 @@ namespace SQLITEDATABASE
             }
 
             return 0;
+            }
         }
 
         /// <summary>
@@ -2701,6 +3208,8 @@ namespace SQLITEDATABASE
         /// <returns>错误代码：0=合格，1~3同Check1，4=外观不良</returns>
         public static int Check2(string WOCODE, string PARTNOID, string SN, float resMax = 50, bool aoiOnlyMode = false)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             try
             {
                 string _connstr = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
@@ -2717,13 +3226,23 @@ namespace SQLITEDATABASE
                 if (!string.IsNullOrEmpty(_connstr))
                 {
                     string sql = $"SELECT ID, SN, TAKEPHOTO1, RES, TVMAXVOLTAGE, TVRESULT, PRESSURE_RESULT, TAKEPHOTO2 FROM BusbarCompressionData  where ID=(SELECT max(ID)  FROM BusbarCompressionData WHERE sn='{SN}' AND {NonIrTvInfoCondition})";
-                    DataTable dt = Read(sql, _connstr);
-                    
-                    if (dt == null || dt.Rows.Count <= 0)
+                    DataTable dt;
+                    DbQueryState queryState = ReadByState(sql, _connstr, "CHECK2-判定读取", SN, WOCODE, out dt);
+
+                    if (queryState == DbQueryState.QueryFailed)
                     {
-                        // 【系统异常】数据不存在
+                        // 查询失败（locked/busy 退避等待耗尽）与「记录不存在」分开记录；
+                        // 保持现有 NG1 判定与上传报工行为，仅把日志原因写清是查询失败。
+                        WriteErrorLog("[数据库异常]CHECK2-查询失败",
+                            $"判定读取查询失败（非记录不存在），保持现有NG1口径，返回值=1，SQL=[{sql}]",
+                            SN, WOCODE);
+                        return 1;
+                    }
+
+                    if (queryState == DbQueryState.NoRows)
+                    {
                         WriteErrorLog("[数据缺失]CHECK2-记录不存在",
-                            $"产品数据不存在，可能未扫码进站或数据库记录丢失，SQL=[{sql}]，返回值:1",
+                            $"产品数据不存在（真没记录，未重试），可能未扫码进站或绕站，SQL=[{sql}]，返回值=1",
                             SN, WOCODE);
                         return 1;
                     }
@@ -2738,11 +3257,16 @@ namespace SQLITEDATABASE
                         bool _takephoto1 = false;
                         string s_takephoto1 = dt.Rows[0]["TAKEPHOTO1"]?.ToString();
                         
-                        // 增加空值检查
+                        // TAKEPHOTO1 为空（拍照结果未知）与明确为 0（拍照不良）分开记录；空时先回读一次。
                         if (string.IsNullOrWhiteSpace(s_takephoto1))
                         {
-                            WriteErrorLog("[数据缺失]CHECK2-字段为空-TAKEPHOTO1",
-                                $"TAKEPHOTO1字段为空，可能是UpdateTakePhoto1执行失败，返回值:1",
+                            DataTable refresh;
+                            DbQueryState refreshState = ReadByState(sql, _connstr, "CHECK2-TAKEPHOTO1回读", SN, WOCODE, out refresh);
+                            string refreshedRaw = refreshState == DbQueryState.Found
+                                ? Convert.ToString(refresh.Rows[0]["TAKEPHOTO1"])
+                                : s_takephoto1;
+                            WriteErrorLog("[数据缺失]CHECK2-TAKEPHOTO1为空-拍照结果未知",
+                                $"TAKEPHOTO1字段为空（拍照结果未知，非拍照不良；可能UpdateTakePhoto1写库失败），回读状态={refreshState}，回读原始值=[{refreshedRaw}]，保持现有NG1口径，返回值=1",
                                 SN, WOCODE);
                             return 1;
                         }
@@ -2918,6 +3442,7 @@ namespace SQLITEDATABASE
             }
 
             return 1;
+            }
         }
     }
 
@@ -2925,7 +3450,7 @@ namespace SQLITEDATABASE
     public partial class sqlite
     {
         //string connStr = @"Data Source=" + @"D:\sqlliteDb\document.db;Initial Catalog=sqlite;Integrated Security=True;Max Pool Size=10";        
-        public static string connstr = @"Data Source=database\record.db;Pooling=true;FailIfMissing=false";
+        public static string connstr = BuildWorkOrderConnectionString(@"database\record.db", false, false);
 
         #region 读取数据按内部链接来
         /// <summary>
@@ -2963,107 +3488,54 @@ namespace SQLITEDATABASE
 
         #region 读取数据按外部链接来
         /// <summary>
-        /// 指定连接字符串读取数据
-        /// 业务场景：跨工单/多库查询时由上层传入连接
+        /// 指定连接字符串读取数据。
+        /// 三态语义：查到返回非空 DataTable；真没记录返回空 DataTable（不重试）；
+        /// 查询失败（含 locked/busy 退避等待耗尽）返回 null，并由锁重试执行器写数据库异常日志。
         /// </summary>
         /// <param name="sql">查询SQL</param>
-        /// <param name="connstring">SQLite连接字符串</param>
-        /// <returns>查询结果DataTable；异常时返回null</returns>
+        /// <param name="connstring">SQLite连接字符串（须由本类统一构造）</param>
+        /// <returns>查询结果DataTable；查询失败返回null</returns>
         public static DataTable Read(string sql, string connstring)
         {
-            try
-            {
-                using (SQLiteConnection conn = new SQLiteConnection(connstring))
-                {
-                    conn.Open();
-                    using (SQLiteDataAdapter oda = new SQLiteDataAdapter(sql, conn))
-                    {
-                        DataTable dt = new DataTable();
-                        oda.Fill(dt);
-                        return dt;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                WriteErrorLog("[数据库异常]读取失败", $"异常={ex.GetType().Name}，原因={ex.Message}");
-                return null;
-            }
+            DataTable dt;
+            ReadByState(sql, connstring, "Read", string.Empty, string.Empty, out dt);
+            return dt;
         }
         /// <summary>
-        /// 指定连接字符串读取首行首列的字符串结果
-        /// 适用于快速读取单值配置或状态位
+        /// 指定连接字符串读取首行首列的字符串结果。
+        /// 真没记录返回 null 且不重试；锁冲突按统一退避重试。
         /// </summary>
         /// <param name="sql">查询SQL</param>
-        /// <param name="connstring">SQLite连接字符串</param>
-        /// <returns>首行首列字符串；异常时返回null</returns>
+        /// <param name="connstring">SQLite连接字符串（须由本类统一构造）</param>
+        /// <returns>首行首列字符串；真没记录或查询失败返回null</returns>
         public static string ReadString(String sql, string connstring)
         {
-            try
-            {
-                using (SQLiteConnection conn = new SQLiteConnection(connstring))
-                {
-                    conn.Open();
-                    using (SQLiteCommand odc = new SQLiteCommand(sql, conn))
-                    using (SQLiteDataReader reader = odc.ExecuteReader())
-                    {
-                        reader.Read();
-                        string s = reader.GetValue(0).ToString();
-                        return s;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                WriteErrorLog("[数据库异常]读取失败", $"异常={ex.GetType().Name}，原因={ex.Message}");
-                return null;
-            }
+            string value;
+            ReadStringByState(sql, connstring, "ReadString", string.Empty, string.Empty, out value);
+            return value;
         }
         /// <summary>
-        /// 指定连接字符串执行非查询SQL，并带重试机制
-        /// 重试策略：异常时最多重试3次，每次间隔100ms，主要应对SQLite锁冲突
+        /// 指定连接字符串执行非查询SQL，并带统一锁等待（设计 2 秒、实际约 3 秒封顶）。
+        /// 仅对 locked/busy 重试，非锁异常不重试；等待耗尽写带操作名/线程/SN/工单/耗时/累计次数的日志。
         /// </summary>
         /// <param name="sql">要执行的SQL语句</param>
-        /// <param name="connstring">SQLite连接字符串</param>
+        /// <param name="connstring">SQLite连接字符串（须由本类统一构造）</param>
         /// <returns>受影响的行数；超出重试或异常返回0</returns>
         public static int excute_sql(string sql, string connstring)
         {
-            int retryCount = 0;
-            int maxRetries = 3;
-            
-            while (retryCount <= maxRetries)
+            using (EnterConnectionGate(connstring))
             {
-                try
-                {
-                    using (SQLiteConnection conn = new SQLiteConnection(connstring))
+                var result = ExecuteWithLockRetry(connstring, "excute_sql", string.Empty, string.Empty,
+                    (conn, busyMs) =>
                     {
-                        conn.Open();
-                        using (SQLiteCommand odc = new SQLiteCommand(sql, conn))
+                        using (var odc = new SQLiteCommand(sql, conn))
                         {
-                            int x = odc.ExecuteNonQuery();
-                            return x;
+                            odc.CommandTimeout = Math.Max(1, (busyMs + 999) / 1000);
+                            return odc.ExecuteNonQuery();
                         }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    retryCount++;
-                    // 如果是最后一次尝试，或者异常不是数据库锁定（通常锁定也是Exception，但为了保险起见对所有异常重试），记录日志
-                    // 实际生产中SQLite Busy/Locked是主要重试目标
-                    
-                    if (retryCount > maxRetries)
-                    {
-                        WriteErrorLog("SQL_EXECUTE_ERROR", 
-                            $"SQL执行失败，已重试{maxRetries}次。SQL=[{sql}] Error=[{ex.Message}]", 
-                            "", "");
-                        return 0;
-                    }
-                    
-                    // 等待一段时间后重试
-                    Thread.Sleep(100);
-                }
+                    });
+                return result.Success ? result.Value : 0;
             }
-            return 0;
         }
 
         #endregion
@@ -3088,8 +3560,11 @@ namespace SQLITEDATABASE
             /// <summary>分流文本（NG1 至 NG4）；合格为 null。</summary>
             public string RiskLevel { get; set; }
 
-            /// <summary>前检拍照是否合格。</summary>
+            /// <summary>前检拍照是否合格（空值按既有口径视为 false，判定语义不变）。</summary>
             public bool TakePhoto1 { get; set; }
+
+            /// <summary>前检拍照三态诊断：null=TAKEPHOTO1为空（拍照结果未知），false=明确拍照不良，true=明确合格。仅供日志区分。</summary>
+            public bool? TakePhoto1State { get; set; }
 
             /// <summary>阻值实测值；无法解析时为 -1。</summary>
             public float Res { get; set; }
@@ -3125,18 +3600,43 @@ namespace SQLITEDATABASE
         /// <returns>读到行返回 true。</returns>
         public static bool TryLoadNgJudgementRow(string WOCODE, string PARTNOID, string SN, out NgJudgementRow row)
         {
+            string failureReason;
+            DbQueryState state;
+            return TryLoadNgJudgementRowEx(WOCODE, PARTNOID, SN, out row, out state, out failureReason);
+        }
+
+        /// <summary>
+        /// 判定行读取的三态版本：返回值 false 时由 <paramref name="state"/> 区分
+        /// 「真没记录（NoRows）」与「查询失败（QueryFailed，locked/busy 等待耗尽）」，禁止上层混为一谈。
+        /// </summary>
+        public static bool TryLoadNgJudgementRowEx(string WOCODE, string PARTNOID, string SN,
+            out NgJudgementRow row, out DbQueryState state, out string failureReason)
+        {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             row = null;
+            state = DbQueryState.QueryFailed;
+            failureReason = string.Empty;
             try
             {
                 string _connstr = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
-                if (string.IsNullOrEmpty(_connstr)) return false;
+                if (string.IsNullOrEmpty(_connstr))
+                {
+                    failureReason = "工单库连接串为空";
+                    return false;
+                }
 
                 string sql = $"SELECT ID, FAILURE_CODE, FAILURE_NAME, RISK_LEVEL, TAKEPHOTO1, RES, TVMAXVOLTAGE, TVRESULT, TVInfo, TV_TERMINAL_CODE, PRESSURE_RESULT, TAKEPHOTO2 " +
                              $"FROM BusbarCompressionData WHERE ID=(SELECT max(ID) FROM BusbarCompressionData WHERE sn='{EscapeSqlLiteral(SN)}' AND {NonIrTvInfoCondition})";
-                DataTable dt = Read(sql, _connstr);
-                if (dt == null || dt.Rows.Count == 0)
+                DataTable dt;
+                state = ReadByState(sql, _connstr, "TryLoadNgJudgementRow", SN, WOCODE, out dt);
+                if (state != DbQueryState.Found)
                 {
-                    WriteErrorLog("[追踪]TryLoadNgJudgementRow", dt == null ? "非IR行查询失败" : "当前SN无非IR行", SN, WOCODE);
+                    failureReason = state == DbQueryState.QueryFailed
+                        ? "非IR行查询失败（数据库锁退避等待耗尽，非记录不存在）"
+                        : "当前SN无非IR行（真没记录，未重试）";
+                    WriteErrorLog(state == DbQueryState.QueryFailed ? "[数据库异常]TryLoadNgJudgementRow-查询失败" : "[追踪]TryLoadNgJudgementRow",
+                        failureReason, SN, WOCODE);
                     return false;
                 }
 
@@ -3172,6 +3672,7 @@ namespace SQLITEDATABASE
                     FailureName = r["FAILURE_NAME"] == DBNull.Value ? null : Convert.ToString(r["FAILURE_NAME"]),
                     RiskLevel = r["RISK_LEVEL"] == DBNull.Value ? null : Convert.ToString(r["RISK_LEVEL"]),
                     TakePhoto1 = TryParseDbBool(r["TAKEPHOTO1"]),
+                    TakePhoto1State = ParseNullableBool(r["TAKEPHOTO1"]),
                     Res = res,
                     TvMaxVoltage = tvVoltage,
                     TvResult = TryParseDbBool(r["TVRESULT"]),
@@ -3180,14 +3681,19 @@ namespace SQLITEDATABASE
                     PressureResult = pressure,
                     TakePhoto2 = TryParseDbBool(r["TAKEPHOTO2"])
                 };
+                state = DbQueryState.Found;
                 return true;
             }
             catch (Exception ex)
             {
+                state = DbQueryState.QueryFailed;
+                failureReason = $"TryLoadNgJudgementRow异常: {ex.Message}";
                 WriteErrorLog("[数据库异常]TryLoadNgJudgementRow失败", $"异常: {ex.Message}", SN, WOCODE);
                 return false;
             }
+            }
         }
+
 
         /// <summary>
         /// 写入不良判定三列。failureCode 为空表示合格，三列写 NULL。
@@ -3205,6 +3711,8 @@ namespace SQLITEDATABASE
         public static bool UpdateFailureClassification(string WOCODE, string PARTNOID, string SN,
             string failureCode, string riskLevel, string failureName)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             var elapsed = Stopwatch.StartNew();
             try
             {
@@ -3215,12 +3723,13 @@ namespace SQLITEDATABASE
                     return false;
                 }
 
-                using (var db = new SQLiteConnection(_connstr + ";Default Timeout=3"))
+                using (var db = new SQLiteConnection(_connstr))
                 {
-                    db.Open();
+                    ApplyBusyTimeout(db);
                     using (var tx = db.BeginTransaction())
                     using (var cmd = db.CreateCommand())
                     {
+                        cmd.CommandTimeout = 2;
                         cmd.Transaction = tx;
                         cmd.Parameters.AddWithValue("@sn", SN);
                         cmd.Parameters.AddWithValue("@code", (object)failureCode ?? DBNull.Value);
@@ -3255,9 +3764,11 @@ namespace SQLITEDATABASE
             }
             catch (Exception ex)
             {
+                NoteDirectLockFailure("UpdateFailureClassification", SN, WOCODE, ex);
                 WriteErrorLog("[数据库异常]判定保存失败",
                     $"流程=CHECK归档, 项目={failureCode}, 分流={riskLevel}, 耗时={elapsed.ElapsedMilliseconds}ms, 异常={ex.GetType().Name}, 原因={ex.Message}", SN, WOCODE);
                 return false;
+            }
             }
         }
 
@@ -3274,6 +3785,8 @@ namespace SQLITEDATABASE
         /// <returns>成功读到次数时返回 true。</returns>
         public static bool TryGetRetestEntryCount(string WOCODE, string PARTNOID, string SN, string processScope, out int entryCount)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             entryCount = 0;
             if (string.IsNullOrWhiteSpace(WOCODE) || string.IsNullOrWhiteSpace(SN)
                 || !File.Exists(Path.Combine(Environment.CurrentDirectory, "数据库", WOCODE + ".db")))
@@ -3284,11 +3797,12 @@ namespace SQLITEDATABASE
             if (string.IsNullOrEmpty(cs)) return false;
             try
             {
-                using (var db = new SQLiteConnection(cs + ";Default Timeout=3"))
+                using (var db = new SQLiteConnection(cs))
                 {
-                    db.Open();
+                    ApplyBusyTimeout(db);
                     using (var cmd = db.CreateCommand())
                     {
+                        cmd.CommandTimeout = 2;
                         cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='RetestEntryCounter'";
                         if (cmd.ExecuteScalar() == null) return false;
                         cmd.CommandText = "SELECT ENTRY_COUNT FROM RetestEntryCounter WHERE SN=@sn AND PROCESS_SCOPE=@scope";
@@ -3304,8 +3818,10 @@ namespace SQLITEDATABASE
             catch (Exception ex)
             {
                 entryCount = 0;
+                NoteDirectLockFailure("TryGetRetestEntryCount", SN, WOCODE, ex);
                 WriteErrorLog("[数据库异常]只读入口次数查询失败", $"类别={processScope}, 异常={ex.Message}", SN, WOCODE);
                 return false;
+            }
             }
         }
 
@@ -3323,16 +3839,19 @@ namespace SQLITEDATABASE
         public static bool RegisterTvResultPendingCommit(string WOCODE, string PARTNOID, string SN,
             string testMode, long attemptRowId, string stationLabel)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             if (string.IsNullOrWhiteSpace(WOCODE) || string.IsNullOrWhiteSpace(SN)) return false;
             try
             {
                 string cs = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
                 if (string.IsNullOrEmpty(cs)) return false;
-                using (var db = new SQLiteConnection(cs + ";Default Timeout=3"))
+                using (var db = new SQLiteConnection(cs))
                 {
-                    db.Open();
+                    ApplyBusyTimeout(db);
                     using (var cmd = db.CreateCommand())
                     {
+                        cmd.CommandTimeout = 2;
                         cmd.CommandText = @"CREATE TABLE IF NOT EXISTS TvResultPendingCommit(
                             SN TEXT NOT NULL, WOCODE TEXT NOT NULL, TEST_MODE TEXT NOT NULL,
                             ATTEMPT_ROW_ID INTEGER NOT NULL, REGISTERED_AT TEXT NOT NULL, STATION_LABEL TEXT,
@@ -3369,8 +3888,10 @@ namespace SQLITEDATABASE
             }
             catch (Exception ex)
             {
+                NoteDirectLockFailure("RegisterTvResultPendingCommit", SN, WOCODE, ex);
                 WriteErrorLog("[告警]RegisterTvResultPendingCommit失败", $"mode={testMode}, attemptRowId={attemptRowId}, 异常={ex.Message}", SN, WOCODE);
                 return false;
+            }
             }
         }
 
@@ -3382,16 +3903,19 @@ namespace SQLITEDATABASE
         public static bool ClearTvResultPendingCommit(string WOCODE, string PARTNOID, string SN,
             string testMode = null, long? attemptRowId = null)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             if (string.IsNullOrWhiteSpace(SN)) return false;
             try
             {
                 string cs = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
                 if (string.IsNullOrEmpty(cs)) return false;
-                using (var db = new SQLiteConnection(cs + ";Default Timeout=3"))
+                using (var db = new SQLiteConnection(cs))
                 {
-                    db.Open();
+                    ApplyBusyTimeout(db);
                     using (var cmd = db.CreateCommand())
                     {
+                        cmd.CommandTimeout = 2;
                         cmd.CommandText = @"CREATE TABLE IF NOT EXISTS TvResultPendingCommit(
                             SN TEXT NOT NULL, WOCODE TEXT NOT NULL, TEST_MODE TEXT NOT NULL,
                             ATTEMPT_ROW_ID INTEGER NOT NULL, REGISTERED_AT TEXT NOT NULL, STATION_LABEL TEXT,
@@ -3422,9 +3946,11 @@ namespace SQLITEDATABASE
             }
             catch (Exception ex)
             {
+                NoteDirectLockFailure("ClearTvResultPendingCommit", SN, WOCODE, ex);
                 WriteErrorLog("[告警]ClearTvResultPendingCommit失败",
                     $"mode={testMode}, attemptRowId={attemptRowId}, 异常={ex.Message}", SN, WOCODE);
                 return false;
+            }
             }
         }
 
@@ -3436,16 +3962,19 @@ namespace SQLITEDATABASE
         public static bool HasTvResultPendingCommit(string WOCODE, string PARTNOID, string SN,
             long attemptRowId, out TvResultPendingCommitRow row)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             row = null;
             if (string.IsNullOrWhiteSpace(SN)) return false;
             try
             {
                 string cs = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
                 if (string.IsNullOrEmpty(cs)) return false;
-                using (var db = new SQLiteConnection(cs + ";Default Timeout=3"))
+                using (var db = new SQLiteConnection(cs))
                 using (var cmd = db.CreateCommand())
                 {
-                    db.Open();
+                    cmd.CommandTimeout = 2;
+                    ApplyBusyTimeout(db);
                     cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='TvResultPendingCommit'";
                     if (cmd.ExecuteScalar() == null) return false;
                     cmd.CommandText = @"SELECT SN, WOCODE, TEST_MODE, ATTEMPT_ROW_ID, REGISTERED_AT, STATION_LABEL
@@ -3474,8 +4003,10 @@ namespace SQLITEDATABASE
             }
             catch (Exception ex)
             {
+                NoteDirectLockFailure("HasTvResultPendingCommit", SN, WOCODE, ex);
                 WriteErrorLog("[告警]HasTvResultPendingCommit失败", $"attemptRowId={attemptRowId}, 异常={ex.Message}", SN, WOCODE);
                 return false;
+            }
             }
         }
 
@@ -3487,16 +4018,19 @@ namespace SQLITEDATABASE
         public static List<TvResultPendingCommitRow> GetTvResultPendingCommitRows(string WOCODE, string PARTNOID,
             string SN, long latestRowId)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             var rows = new List<TvResultPendingCommitRow>();
             if (string.IsNullOrWhiteSpace(SN)) return rows;
             try
             {
                 string cs = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
                 if (string.IsNullOrEmpty(cs)) return rows;
-                using (var db = new SQLiteConnection(cs + ";Default Timeout=3"))
+                using (var db = new SQLiteConnection(cs))
                 using (var cmd = db.CreateCommand())
                 {
-                    db.Open();
+                    cmd.CommandTimeout = 2;
+                    ApplyBusyTimeout(db);
                     cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='TvResultPendingCommit'";
                     if (cmd.ExecuteScalar() == null) return rows;
                     cmd.CommandText = @"SELECT SN, WOCODE, TEST_MODE, ATTEMPT_ROW_ID, REGISTERED_AT, STATION_LABEL
@@ -3526,9 +4060,11 @@ namespace SQLITEDATABASE
             }
             catch (Exception ex)
             {
+                NoteDirectLockFailure("GetTvResultPendingCommitRows", SN, WOCODE, ex);
                 WriteErrorLog("[告警]GetTvResultPendingCommitRows失败", $"latestRowId={latestRowId}, 异常: {ex.Message}", SN, WOCODE);
             }
             return rows;
+            }
         }
 
         /// <summary>
@@ -3549,17 +4085,20 @@ namespace SQLITEDATABASE
             string testMode, string marker, string stationCode, string equipmentId, long roundStartRowId,
             int expectedLostRowCount = 1)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             if (string.IsNullOrWhiteSpace(WOCODE) || string.IsNullOrWhiteSpace(SN)) return 0;
             try
             {
                 string cs = PrepareWorkOrderDatabase(WOCODE, PARTNOID, SN, false);
                 if (string.IsNullOrEmpty(cs)) return 0;
                 string escapedSn = EscapeSqlLiteral(SN);
-                using (var db = new SQLiteConnection(cs + ";Default Timeout=3"))
+                using (var db = new SQLiteConnection(cs))
                 {
-                    db.Open();
+                    ApplyBusyTimeout(db);
                     using (var cmd = db.CreateCommand())
                     {
+                        cmd.CommandTimeout = 2;
                         // 幂等：本轮已有足量 [TV_RESULT_LOST] 补写行则直接复用，避免重复 CHECK1 重复补行
                         cmd.CommandText = @"SELECT COUNT(*) FROM BusbarCompressionData
                             WHERE SN=@sn AND TVInfo=@marker AND FAILURE_CODE=@code AND ID>=@roundStart";
@@ -3638,8 +4177,10 @@ namespace SQLITEDATABASE
             }
             catch (Exception ex)
             {
+                NoteDirectLockFailure("InsertLostElectricalResultRow", SN, WOCODE, ex);
                 WriteErrorLog("[告警]InsertLostElectricalResultRow失败", $"mode={testMode}, 异常: {ex.Message}", SN, WOCODE);
                 return 0;
+            }
             }
         }
 
@@ -3651,14 +4192,27 @@ namespace SQLITEDATABASE
         /// <exception cref="InvalidOperationException">工单库不可用，调用方应保留核验失败状态。</exception>
         public static bool HasRiskLevelNg2(string WOCODE, string PARTNOID, string SN)
         {
+            using (EnterWorkOrderGate(WOCODE))
+            {
             string cs = CheckDataBase(WOCODE, PARTNOID, SN);
             if (string.IsNullOrEmpty(cs)) throw new InvalidOperationException("工单库不可用");
-            using (var db = new SQLiteConnection(cs + ";Default Timeout=3"))
+            using (var db = new SQLiteConnection(cs))
             using (var cmd = new SQLiteCommand(RiskLookupSql, db))
             {
-                db.Open();
+                cmd.CommandTimeout = 2;
+                ApplyBusyTimeout(db);
                 cmd.Parameters.AddWithValue("@sn", SN);
-                return cmd.ExecuteScalar() != null;
+                try
+                {
+                    return cmd.ExecuteScalar() != null;
+                }
+                catch (Exception ex)
+                {
+                    // 与其他直连路径统一：锁失败计数并记日志后原样抛出，判定出口不变（调用方 catch 保持核验失败）。
+                    NoteDirectLockFailure("HasRiskLevelNg2", SN, WOCODE, ex);
+                    throw;
+                }
+            }
             }
         }
 

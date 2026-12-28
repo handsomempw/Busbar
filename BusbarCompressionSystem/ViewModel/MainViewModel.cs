@@ -424,14 +424,16 @@ namespace BusbarCompressionSystem.ViewModel
         {
             if (IsDualYElectricalTestModeActive() || IsInspectionSn(sn)) return false;
             sqlite.NgJudgementRow row;
+            sqlite.DbQueryState queryState;
+            string queryFailureReason;
             string part = DataModel.Processmodel.PartNOID;
-            bool loaded = sqlite.TryLoadNgJudgementRow(wo, part, sn, out row);
+            bool loaded = sqlite.TryLoadNgJudgementRowEx(wo, part, sn, out row, out queryState, out queryFailureReason);
             if (loaded && sqlite.AllowsElectricalTest(row)) return false;
             if (station <= 2) WriteTvOkSignalForIrEnable(station, false);
             int address = DataModel.Settingmodel.AddressStart + 5 + 2 * station;
             if (!loaded)
             {
-                CompleteUnavailableEntry(station, address, sn, wo, part);
+                CompleteUnavailableEntry(station, address, sn, wo, part, queryState, queryFailureReason);
                 return true;
             }
             string reason = row.FailureCode ?? (row.TakePhoto1 ? row.TvInfo : "前检缺图或未取得回图记录");
@@ -446,7 +448,10 @@ namespace BusbarCompressionSystem.ViewModel
         /// <param name="sn">当前产品编号。</param>
         /// <param name="wo">工单号。</param>
         /// <param name="part">工单料号。</param>
-        private void CompleteUnavailableEntry(int station, int address, string sn, string wo, string part)
+        /// <param name="queryState">入口读取三态：NoRows=真没记录，QueryFailed=查询失败。</param>
+        /// <param name="queryFailureReason">查询失败原因，仅 QueryFailed 时有值。</param>
+        private void CompleteUnavailableEntry(int station, int address, string sn, string wo, string part,
+            sqlite.DbQueryState queryState = sqlite.DbQueryState.NoRows, string queryFailureReason = null)
         {
             bool saved = !IsDualYElectricalTestModeActive()
                 && !string.IsNullOrWhiteSpace(sn) && !string.IsNullOrWhiteSpace(wo)
@@ -454,7 +459,10 @@ namespace BusbarCompressionSystem.ViewModel
                     RiskLevel.Photo, NgFailureCodes.GetDisplayName(NgFailureCodes.CheckFailed));
             ushort signal = saved ? (ushort)1 : (ushort)2;
             bool written = PLC_write(address.ToString(), signal);
-            writeLog($"[耐压{station}] 工单={wo}，SN={sn}，数据库核验失败，跳过电测，D{address}={signal}，写入={written}，"
+            string causeText = queryState == sqlite.DbQueryState.QueryFailed
+                ? $"查询失败（{queryFailureReason ?? "数据库锁等待耗尽"}，非记录不存在）"
+                : "真没记录（未扫码或绕站）";
+            writeLog($"[耐压{station}] 工单={wo}，SN={sn}，数据库核验失败，原因={causeText}，跳过电测，D{address}={signal}，写入={written}，"
                 + (saved ? "由CHECK1报NG1" : "请人工核对工位和报工"), true);
         }
 
@@ -475,7 +483,9 @@ namespace BusbarCompressionSystem.ViewModel
             int address = DataModel.Settingmodel.AddressStart + 5 + station * 2;
             if (station <= 2) WriteTvOkSignalForIrEnable(station, false);
             if (decision == sqlite.EntryDecision.Unavailable)
-                CompleteUnavailableEntry(station, address, sn, wo, part);
+                // 入口计数核验失败是查询失败（工单库不可用/锁等待耗尽），不是真没记录，日志须分开写。
+                CompleteUnavailableEntry(station, address, sn, wo, part,
+                    sqlite.DbQueryState.QueryFailed, "入口计数核验失败，工单库不可用");
             else
                 PersistRetestLimitAndRelease(station, $"耐压{station}", sn, wo, part, address, 1);
             return false;
@@ -920,7 +930,9 @@ namespace BusbarCompressionSystem.ViewModel
 
         /// <summary>
         /// 扫码进站共用业务链。
-        /// 该方法负责 MES 解码、工单与规格校验、本地 SQLite 建账、PLC 产品码写入；双Y模式在同一链路上按工位选择产品码地址并开始独立测试会话。
+        /// 该方法负责 MES 解码、工单与规格校验、本地 SQLite 建账、PLC 产品码写入；
+        /// 建账成功后再写 PLC 产品码，建账失败直接返回扫码失败（PLC 不留产品码）；
+        /// 双Y模式在同一链路上按工位选择产品码地址并开始独立测试会话。
         /// </summary>
         /// <param name="snstr">扫码器读取到的原始条码。</param>
         /// <param name="plcSnAddress">扫码成功后写入 PLC 的 D 寄存器地址，内容格式为 SN;WOCODE。</param>
@@ -970,6 +982,17 @@ namespace BusbarCompressionSystem.ViewModel
                 RememberInspectionRunContext(inspectionSn, wocode, partnoid);
                 writeLog($"[{contextTag}] 点检类型：{GetInspectionTypeText(inspectionSn)}，SN={inspectionSn}");
 
+                // 扫码顺序统一：预检通过后先建账，建账成功再写 PLC 产品码；建账失败返回扫码失败，PLC 不留产品码。
+                // 双Y初始化路径同样先确认工单库可用，再写 D800/D950 产品码。
+                string persistenceAction = beginDualYProductSession ? "初始化本地测试数据库" : "创建数据库记录";
+                writeLog($"[{contextTag}] {persistenceAction}: wocode={wocode}, partnoid={partnoid}, SN={inspectionSn}, 工位={DataModel.Settingmodel.SETTING_DATA.StationCode}, 设备={DataModel.Settingmodel.SETTING_DATA.MachineID}");
+                bool dbResult = PrepareScanPersistence(wocode, partnoid, inspectionSn, beginDualYProductSession, DateTime.Now);
+                if (!dbResult)
+                {
+                    writeLog($"[{contextTag}] 本地数据准备失败，wocode={wocode}, SN={inspectionSn}；扫码失败，未写PLC产品码", true);
+                    return beginDualYProductSession ? "本地测试数据库初始化失败" : "扫码建账失败";
+                }
+
                 bool plcWriteOk = PLC_Writestring(plcSnAddress.ToString(), $"{inspectionSn};{wocode}");
                 writeLog($"[{contextTag}] 写入PLC地址 D{plcSnAddress}: {(plcWriteOk ? "成功" : "失败")} | {inspectionSn};{wocode}");
                 if (!plcWriteOk)
@@ -979,18 +1002,6 @@ namespace BusbarCompressionSystem.ViewModel
                     if (plcWriteRequired)
                     {
                         return "PLC产品码写入失败";
-                    }
-                }
-
-                bool dbResult = PrepareScanPersistence(wocode, partnoid, inspectionSn, beginDualYProductSession, DateTime.Now);
-                string persistenceAction = beginDualYProductSession ? "初始化本地测试数据库" : "创建数据库记录";
-                writeLog($"[{contextTag}] {persistenceAction}: wocode={wocode}, partnoid={partnoid}, SN={inspectionSn}, 工位={DataModel.Settingmodel.SETTING_DATA.StationCode}, 设备={DataModel.Settingmodel.SETTING_DATA.MachineID}");
-                if (!dbResult)
-                {
-                    writeLog($"[{contextTag}] 本地数据准备失败，wocode={wocode}, SN={inspectionSn}", true);
-                    if (beginDualYProductSession)
-                    {
-                        return "本地测试数据库初始化失败";
                     }
                 }
 
@@ -1067,7 +1078,17 @@ namespace BusbarCompressionSystem.ViewModel
                     }
                 }
 
-                // 写入PLC和数据库
+                // 扫码顺序统一：预检通过后先建账，建账成功再写 PLC 产品码；建账失败返回扫码失败，PLC 不留产品码。
+                // 双Y初始化路径同理先确保工单库可用，再写 D800/D950 产品码。
+                string persistenceAction = beginDualYProductSession ? "初始化本地测试数据库" : "创建数据库记录";
+                writeLog($"[{contextTag}] {persistenceAction}: wocode={wocode}, partnoid={partnoid}, SN={sn}, 工位={DataModel.Settingmodel.SETTING_DATA.StationCode}, 设备={DataModel.Settingmodel.SETTING_DATA.MachineID}");
+                bool dbResult = PrepareScanPersistence(wocode, partnoid, sn, beginDualYProductSession, DateTime.Now);
+                if (!dbResult)
+                {
+                    writeLog($"[{contextTag}] 本地数据准备失败，wocode={wocode}, SN={sn}；扫码失败，未写PLC产品码", true);
+                    return beginDualYProductSession ? "本地测试数据库初始化失败" : "扫码建账失败";
+                }
+
                 bool plcWriteOk = PLC_Writestring(plcSnAddress.ToString(), $"{sn};{wocode}");
                 writeLog($"[{contextTag}] 写入PLC地址 D{plcSnAddress}: {(plcWriteOk ? "成功" : "失败")} | {sn};{wocode}");
                 if (!plcWriteOk)
@@ -1077,19 +1098,6 @@ namespace BusbarCompressionSystem.ViewModel
                     if (plcWriteRequired)
                     {
                         return "PLC产品码写入失败";
-                    }
-                }
-                
-                string persistenceAction = beginDualYProductSession ? "初始化本地测试数据库" : "创建数据库记录";
-                writeLog($"[{contextTag}] {persistenceAction}: wocode={wocode}, partnoid={partnoid}, SN={sn}, 工位={DataModel.Settingmodel.SETTING_DATA.StationCode}, 设备={DataModel.Settingmodel.SETTING_DATA.MachineID}");
-                bool dbResult = PrepareScanPersistence(wocode, partnoid, sn, beginDualYProductSession, DateTime.Now);
-
-                if (!dbResult)
-                {
-                    writeLog($"[{contextTag}] 本地数据准备失败，wocode={wocode}, SN={sn}", true);
-                    if (beginDualYProductSession)
-                    {
-                        return "本地测试数据库初始化失败";
                     }
                 }
 
@@ -1247,6 +1255,15 @@ namespace BusbarCompressionSystem.ViewModel
                 return retestScanError;
             }
 
+            // 扫码顺序统一：先建账，建账成功再写 PLC 产品码；建账失败返回扫码失败，PLC 不留产品码。
+            writeLog($"[联动扫码] 创建数据库记录: wocode={wocode}, partnoid={partnoid}, SN={sn}, 工位={DataModel.Settingmodel.SETTING_DATA.StationCode}, 设备={DataModel.Settingmodel.SETTING_DATA.MachineID}");
+            bool dbResult = sqlite.CREATENEWLINE(wocode, partnoid, sn, DataModel.Settingmodel.SETTING_DATA.StationCode, DataModel.Settingmodel.SETTING_DATA.MachineID, DateTime.Now);
+            if (!dbResult)
+            {
+                writeLog($"[联动扫码] 数据库记录创建失败！wocode={wocode}, SN={sn}；扫码失败，未写PLC产品码", true);
+                return "联动扫码数据库记录创建失败";
+            }
+
             string productCode = $"{sn};{wocode}";
             bool plcWriteOk = PLC_Writestring(DataModel.Settingmodel.AddressSN.ToString(), productCode);
             writeLog($"[联动扫码] 写入PLC地址 {DataModel.Settingmodel.AddressSN}: {(plcWriteOk ? "成功" : "失败")} | {productCode}");
@@ -1254,14 +1271,6 @@ namespace BusbarCompressionSystem.ViewModel
             {
                 writePlcError($"[PLC写入异常]联动扫码-写入AddressSN失败 | AddressSN={DataModel.Settingmodel.AddressSN}, 内容长度={(productCode?.Length ?? 0)}, SN={sn}, WO={wocode}");
                 return "联动扫码写入PLC产品码失败";
-            }
-
-            writeLog($"[联动扫码] 创建数据库记录: wocode={wocode}, partnoid={partnoid}, SN={sn}, 工位={DataModel.Settingmodel.SETTING_DATA.StationCode}, 设备={DataModel.Settingmodel.SETTING_DATA.MachineID}");
-            bool dbResult = sqlite.CREATENEWLINE(wocode, partnoid, sn, DataModel.Settingmodel.SETTING_DATA.StationCode, DataModel.Settingmodel.SETTING_DATA.MachineID, DateTime.Now);
-            if (!dbResult)
-            {
-                writeLog($"[联动扫码] 数据库记录创建失败！wocode={wocode}, SN={sn}", true);
-                return "联动扫码数据库记录创建失败";
             }
 
             writeLog("[联动扫码] 扫码业务处理成功");
@@ -1903,8 +1912,20 @@ namespace BusbarCompressionSystem.ViewModel
             }
 
             bool saved = sqlite.UpdateTakePhoto1(wocode, product.PartNOID, sn, captured);
+            bool? takePhoto1State = null;
+            if (!saved)
+            {
+                // 写库撞锁/失败时先重试写库并回读，区分「空=拍照结果未知」与「明确0=拍照不良」
+                takePhoto1State = sqlite.RetryUpdateTakePhoto1AndVerify(wocode, product.PartNOID, sn, captured);
+                saved = takePhoto1State.HasValue && takePhoto1State.Value == captured;
+            }
             if (!saved || !captured)
-                writeLog($"[拍照留底] SN={sn}，三相机回图={captured}，拍照结果写入={saved}，继续至CHECK1综合分流", true);
+            {
+                string photoStateText = !captured ? "拍照不良（相机回图不齐）"
+                    : (takePhoto1State.HasValue ? (takePhoto1State.Value ? "拍照合格（写库已补成功）" : "拍照不良（明确为0）")
+                        : "拍照结果未知（TAKEPHOTO1为空，非拍照不良）");
+                writeLog($"[拍照留底] SN={sn}，三相机回图={captured}，拍照结果写入={saved}，拍照结论={photoStateText}，继续至CHECK1综合分流", true);
+            }
             AddPrecheckRecord(product, captured);
             if (!PLC_write((DataModel.Settingmodel.AddressStart + 3).ToString(), 1))
                 writePlcError($"[前检握手失败] SN={sn}，三相机回图={captured}，写完成信号失败");
