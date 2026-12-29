@@ -1,73 +1,315 @@
 ﻿using BusbarCompressionSystem.Model.FaraVision;
 using BusbarCompressionSystem.Model.FaraVision.Tool;
+using BusbarCompressionSystem.Utils;
 using BusbarCompressionSystem.ViewModel;
 using HalconDotNet;
-using Microsoft.Win32;
 using Panuon.WPF.UI;
 using PositionDetect;
 using System;
 using System.Collections.Generic;
+using System.Collections.Specialized;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media.Imaging;
 
 namespace BusbarCompressionSystem.Model.FaraVision
 {
     /// <summary>
-    /// 模板匹配模型设置窗口，负责模板特征圈选、模型生成、shm 保存、模型加载与基准点写入。
+    /// 模板匹配/模板定位模型设置窗口。
+    /// 模型草稿在窗口打开期间独立存在，四状态闭环：已发布 / 待预览 / 待发布 / 发布失败。
+    /// 在线 AOI 只消费已发布模型与基准；发布成功下一帧生效，不做 SN 等待。
     /// </summary>
     public partial class ModelWindow : WindowX
     {
-
-        ViewModelLocator vml = null;
-        private string _modelStatus = "未导出";
+        private ViewModelLocator vml;
         private readonly ToolModel _tool;
+        private readonly ToolModel _settingDraftTool;
+        private readonly ToolModel _liveTool;
+
         private List<TemplateFeatureDefinition> _publishedTemplateFeatures = new List<TemplateFeatureDefinition>();
         private int _publishedTemplateImageWidth;
         private int _publishedTemplateImageHeight;
+        private double _publishedInitX;
+        private double _publishedInitY;
+        private double _publishedRefRow;
+        private double _publishedRefCol;
+        private double _publishedRefAngleDeg;
+
         private int _restoredFeatureCount;
         private string _sessionRestoreMessage = string.Empty;
+        private bool _sessionImageChangedFromSettingDraft;
+        private bool _sizeMismatchNeedsReteach;
+
+        private double _draftInitX;
+        private double _draftInitY;
+        private double _draftRefRow;
+        private double _draftRefCol;
+        private double _draftRefAngleDeg;
+        private bool _draftReferenceValid;
+        private double _lastReferenceScore;
+        private string _referenceStatusLine = string.Empty;
+        private string _detailStatus = string.Empty;
+
+        private bool _restoringSession;
+        private bool _sessionDisposed;
+        private bool _permissionLost;
+        private string _permissionLossReason = "权限结束";
+
+        /// <summary>自动化验收可注入脚本化弹窗结果；生产环境为 null，走真实 Panuon 对话框。</summary>
+        internal Func<string, string, MessageBoxButton, MessageBoxIcon, MessageBoxResult> DialogPromptHandler { get; set; }
+        /// <summary>自动化验收可拦截非模态气泡通知；生产环境为 null，走真实 NoticeBox。</summary>
+        internal Action<string, string, MessageBoxIcon> NoticeHandler { get; set; }
+
+        private Button _recalibrateButton;
+        private Button _revertDraftButton;
+
+        /// <summary>当前四状态闭环状态。</summary>
+        internal TemplatePublishState CurrentPublishState
+        {
+            get { return vml.PositionDetectViewModel.DATA.PublishState; }
+        }
+
+        /// <summary>是否存在尚未发布的模型草稿（用于权限回收判断与统一提示）。</summary>
+        internal bool HasUnsavedModelDraft
+        {
+            get
+            {
+                var data = vml?.PositionDetectViewModel?.DATA;
+                return data != null && !_permissionLost
+                    && (data.PublishState != TemplatePublishState.已发布 || data.IsDrawing);
+            }
+        }
 
         /// <summary>
-        /// 打开当前工具的模板示教会话，复制示教图、恢复 Tool XML 中的可编辑区域并同步生产搜索参数。
-        /// 窗口内维护 HALCON Region 和临时模型句柄；几何配方、正式 .shm 与在线模型在“保存并发布”成功后按同一 Tool 序号更新。
+        /// 权限到期、切工程或关软件时放弃本窗口未发布草稿，不弹确认框、不写正式文件。
+        /// 返回值表示是否放弃了未确认内容，供主窗口汇总成一次统一提示。
         /// </summary>
-        /// <param name="image">当前工具的示教图像；窗口复制后独立管理，调用方仍保留原图所有权。</param>
-        /// <param name="modelFilename">当前工具正式 .shm 的完整路径。</param>
-        /// <param name="tool">当前工具配置，提供持久化特征配方、PositionROI、角域、分值和基准数据。</param>
-        public ModelWindow(HObject image, string modelFilename, ToolModel tool)
+        public bool DiscardForPermissionLoss()
         {
-            _tool = tool ?? throw new ArgumentNullException(nameof(tool));
+            return DiscardForPermissionLoss("权限结束/切工程/关软件");
+        }
+
+        public bool DiscardForPermissionLoss(string reason)
+        {
+            if (_permissionLost)
+            {
+                return false;
+            }
+
+            var data = vml?.PositionDetectViewModel?.DATA;
+            bool hadDraft = HasUnsavedModelDraft;
+            _permissionLost = true;
+            _permissionLossReason = reason;
+
+            if (data != null)
+            {
+                vml.PositionDetectViewModel.CancelCurrentDraw("模型设置权限结束");
+                vml.Main.WriteInteractionLog(
+                    "DRAFT",
+                    "DISCARD_MODEL_WINDOW",
+                    hadDraft ? "已放弃" : "关闭窗口",
+                    $"Tool{_tool?.Index}, 原因={reason}, 放弃前有未发布草稿={hadDraft}, 原状态={data.PublishState}");
+            }
+
+            try
+            {
+                Close();
+            }
+            catch (Exception ex)
+            {
+                vml?.Main?.WriteInteractionLog("DRAFT", "DISCARD_MODEL_WINDOW", "关闭异常", ex.Message, null, ex);
+            }
+            return hadDraft;
+        }
+
+        /// <summary>
+        /// 打开当前工具的模板示教会话：复印草稿/示教图副本，以在线已发布版本作为“已发布”基线。
+        /// </summary>
+        public ModelWindow(HObject image, string modelFilename, ToolModel tool)
+            : this(image, modelFilename, tool, null, false)
+        {
+        }
+
+        public ModelWindow(HObject image, string modelFilename, ToolModel tool, ToolModel liveTool, bool draftImageChanged)
+        {
+            _settingDraftTool = tool ?? throw new ArgumentNullException(nameof(tool));
             InitializeComponent();
             vml = (ViewModelLocator)this.FindResource("Locator");
-            vml.PositionDetectViewModel.DATA.image?.Dispose();
-            HOperatorSet.CopyImage(image, out vml.PositionDetectViewModel.DATA.image);
-            vml.PositionDetectViewModel.DATA.modelfilename = modelFilename;
-            CapturePublishedRecipeBaseline();
+
+            var tools = vml.Main.DataModel.FaraVisionDataModel.Processmodel.Tools;
+            if (liveTool != null && tools.Any(item => ReferenceEquals(item, liveTool)))
+            {
+                _liveTool = liveTool;
+            }
+            else
+            {
+                _liveTool = tools.FirstOrDefault(item => item.Index == _settingDraftTool.Index)
+                    ?? (tools.Count > 0 && _settingDraftTool.Index >= 1 && _settingDraftTool.Index <= tools.Count
+                        ? tools[_settingDraftTool.Index - 1]
+                        : null);
+            }
+            if (_liveTool == null)
+            {
+                throw new InvalidOperationException("当前工具不在工程工具列表中，无法打开模型示教窗口");
+            }
+
+            _tool = vml.Main.CreateToolSnapshotCopy(_settingDraftTool);
+            if (_tool == null)
+            {
+                throw new InvalidOperationException("模板模型草稿副本创建失败，已取消开窗");
+            }
+            _sessionImageChangedFromSettingDraft = draftImageChanged;
+
+            var data = vml.PositionDetectViewModel.DATA;
+            data.IsBusy = false;
+            data.modelID = null;
+            data.CanPublishReferenceOnly = false;
+            data.PublishState = TemplatePublishState.已发布;
+            HObject sourceImage = MainViewModel.IsValidHalconImage(image)
+                ? image
+                : (_liveTool.Image != null && MainViewModel.IsValidHalconImage(_liveTool.Image) ? _liveTool.Image : null);
+            if (sourceImage == null)
+            {
+                throw new InvalidOperationException("当前工具草稿没有可用示教图像，请先选择示教图");
+            }
+            data.image?.Dispose();
+            HOperatorSet.CopyImage(sourceImage, out data.image);
+            userctr.DataContext = vml.PositionDetectViewModel;
+            data.HWindow = userctr.TeachWindow;
+
+            data.modelfilename = string.IsNullOrWhiteSpace(modelFilename)
+                ? vml.Main.GetShapeModelPath(_liveTool)
+                : modelFilename;
+
+            CaptureOnlineBaseline();
+            TrySyncPreviewMatchSettings(out string settingsError);
             RestoreTemplateFeatureSession();
-            bool settingsReady = TrySyncPreviewMatchSettings(out string settingsError);
-            UpdateModelStatus(settingsReady
-                ? (File.Exists(modelFilename) ? $"已发布 {System.IO.Path.GetFileName(modelFilename)}" : "当前工具尚未发布模型")
-                : settingsError);
-            ConfigureBasePointButtons();
+
+            data.Objects.CollectionChanged += OnSessionObjectsChanged;
+            data.PropertyChanged += OnDataPropertyChanged;
+
+            EnsureSecondaryStatusButtons();
+            UpdateSecondaryButtonStates();
+
+            if (_sizeMismatchNeedsReteach || _sessionImageChangedFromSettingDraft)
+            {
+                SetPublishState(TemplatePublishState.待预览,
+                    !string.IsNullOrWhiteSpace(_sessionRestoreMessage)
+                        ? _sessionRestoreMessage
+                        : "示教图已在工具设置草稿中更换（尚未替换正式示教图），旧基准对当前草稿失效；请核对 ROI 后预览生成模型。放弃可回到已发布");
+            }
+            else
+            {
+                RestoreDraftReferenceFromLive();
+                _draftReferenceValid = true;
+                _referenceStatusLine = BuildOnlineReferenceStatusLine("在线基准");
+                SetPublishState(TemplatePublishState.已发布,
+                    File.Exists(data.modelfilename)
+                        ? $"已加载在线已发布版本（恢复 {_restoredFeatureCount} 个特征）；在线继续使用当前已发布模型"
+                        : "当前工具尚未发布模型；请圈选特征后预览并首次发布");
+            }
+
+            if (!string.IsNullOrWhiteSpace(settingsError))
+            {
+                _detailStatus += "；提示：" + settingsError;
+            }
+
+            // 新建模板工具（尚无已发布 .shm 与已发布特征）：开窗即可直接点包含矩形/包含圆形/排除矩形圈选，
+            // 不必再先点一次“开始圈选特征”。已有模型/特征的工具维持原默认暂停圈选，保证既有路径不变。
+            if (!File.Exists(data.modelfilename) && _publishedTemplateFeatures.Count == 0)
+            {
+                data.ROImode = true;
+            }
+            UpdateModelStatusText();
         }
 
-        /// <summary>
-        /// 记录当前 Tool 已发布的模板特征基线，供本次会话放弃修改或模型发布失败时恢复。
-        /// 基线只复制可序列化几何参数，HALCON Region 始终由模型窗口独立创建和释放。
-        /// </summary>
-        private void CapturePublishedRecipeBaseline()
+        private void OnDataPropertyChanged(object sender, PropertyChangedEventArgs e)
         {
-            _publishedTemplateFeatures = CloneTemplateFeatures(_tool.TemplateFeatures);
-            _publishedTemplateImageWidth = _tool.TemplateFeatureImageWidth;
-            _publishedTemplateImageHeight = _tool.TemplateFeatureImageHeight;
+            if (_sessionDisposed)
+            {
+                return;
+            }
+            if (e.PropertyName == "IsBusy" || e.PropertyName == "IsDrawing"
+                || e.PropertyName == "ActiveDrawMode" || e.PropertyName == "PublishState")
+            {
+                UpdateSecondaryButtonStates();
+            }
         }
 
-        /// <summary>
-        /// 深拷贝模板特征定义集合，隔离 ToolModel 已发布配方与窗口编辑会话。
-        /// </summary>
-        /// <param name="features">待复制的 Tool XML 特征集合；旧工程允许为空。</param>
-        /// <returns>按原顺序排列的独立几何定义集合。</returns>
+        private void EnsureSecondaryStatusButtons()
+        {
+            _recalibrateButton = FindName("RecalibrateBaseButton") as Button;
+            _revertDraftButton = FindName("RevertModelDraftButton") as Button;
+
+            var wrapPanel = (ModelStatusText.Parent as DockPanel)?.Children.OfType<WrapPanel>().FirstOrDefault();
+            if (_recalibrateButton == null && wrapPanel != null)
+            {
+                _recalibrateButton = CreateSecondaryButton("重新校准基准",
+                    "高级操作：用当前示教标准图重新匹配并重新定零点（下游跟随框会随新零点整体偏移）。点击先弹确认，确认后进入待发布，点保存并发布后才生效。",
+                    recalibrateBase_Click);
+                wrapPanel.Children.Add(_recalibrateButton);
+            }
+            if (_revertDraftButton == null && wrapPanel != null)
+            {
+                _revertDraftButton = CreateSecondaryButton("放弃未发布修改",
+                    "放弃本窗口未发布修改并把在线已发布版本复印回草稿，回到已发布；在线模型与工程文件不变。",
+                    revertModelDraft_Click);
+                wrapPanel.Children.Add(_revertDraftButton);
+            }
+        }
+
+        private static Button CreateSecondaryButton(string content, string toolTip, RoutedEventHandler handler)
+        {
+            var button = new Button
+            {
+                Content = content,
+                ToolTip = toolTip,
+                FontSize = 12,
+                Height = 26,
+                Padding = new Thickness(8, 2, 8, 2),
+                Margin = new Thickness(6, 4, 4, 4),
+                Background = System.Windows.Media.Brushes.WhiteSmoke,
+                Foreground = System.Windows.Media.Brushes.DimGray,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            button.Click += handler;
+            return button;
+        }
+
+        private void UpdateSecondaryButtonStates()
+        {
+            var data = vml?.PositionDetectViewModel?.DATA;
+            if (data == null)
+            {
+                return;
+            }
+            bool canInteract = data.CanInteract && !_permissionLost && !_sessionDisposed;
+            if (_recalibrateButton != null)
+            {
+                _recalibrateButton.IsEnabled = canInteract;
+            }
+            if (_revertDraftButton != null)
+            {
+                _revertDraftButton.IsEnabled = canInteract && data.PublishState != TemplatePublishState.已发布;
+            }
+        }
+
+        private void CaptureOnlineBaseline()
+        {
+            _publishedTemplateFeatures = CloneTemplateFeatures(_liveTool.TemplateFeatures);
+            _publishedTemplateImageWidth = _liveTool.TemplateFeatureImageWidth;
+            _publishedTemplateImageHeight = _liveTool.TemplateFeatureImageHeight;
+            _publishedInitX = _liveTool.InitX;
+            _publishedInitY = _liveTool.InitY;
+            _publishedRefRow = _liveTool.ReferenceMatchRow;
+            _publishedRefCol = _liveTool.ReferenceMatchCol;
+            _publishedRefAngleDeg = _liveTool.ReferenceMatchAngleDeg;
+        }
+
         private static List<TemplateFeatureDefinition> CloneTemplateFeatures(IEnumerable<TemplateFeatureDefinition> features)
         {
             return (features ?? Enumerable.Empty<TemplateFeatureDefinition>())
@@ -76,47 +318,66 @@ namespace BusbarCompressionSystem.Model.FaraVision
                 .ToList();
         }
 
-        /// <summary>
-        /// 根据当前示教图尺寸恢复可编辑模板区域。
-        /// 配方图像尺寸与当前图片不一致时保留 ToolModel 原配方并进入重新示教视图，避免旧坐标覆盖不同尺寸图片。
-        /// </summary>
-        private void RestoreTemplateFeatureSession()
+        private void RestoreDraftReferenceFromLive()
         {
-            if (!TryGetSessionImageSize(out int imageWidth, out int imageHeight, out string imageError))
-            {
-                _restoredFeatureCount = vml.PositionDetectViewModel.RestoreTemplateFeatures(
-                    Enumerable.Empty<TemplateFeatureDefinition>(),
-                    out _);
-                _sessionRestoreMessage = $"示教图尺寸读取失败：{imageError}";
-                return;
-            }
-
-            bool hasSavedFeatures = _publishedTemplateFeatures.Count > 0;
-            bool hasSavedImageSize = _publishedTemplateImageWidth > 0 && _publishedTemplateImageHeight > 0;
-            if (hasSavedFeatures
-                && hasSavedImageSize
-                && (_publishedTemplateImageWidth != imageWidth || _publishedTemplateImageHeight != imageHeight))
-            {
-                _restoredFeatureCount = vml.PositionDetectViewModel.RestoreTemplateFeatures(
-                    Enumerable.Empty<TemplateFeatureDefinition>(),
-                    out _);
-                _sessionRestoreMessage =
-                    $"示教图尺寸已变化（配方 {_publishedTemplateImageWidth}x{_publishedTemplateImageHeight}px，当前 {imageWidth}x{imageHeight}px），请重新示教";
-                return;
-            }
-
-            _restoredFeatureCount = vml.PositionDetectViewModel.RestoreTemplateFeatures(
-                _publishedTemplateFeatures,
-                out _sessionRestoreMessage);
+            _draftInitX = _liveTool.InitX;
+            _draftInitY = _liveTool.InitY;
+            _draftRefRow = _liveTool.ReferenceMatchRow;
+            _draftRefCol = _liveTool.ReferenceMatchCol;
+            _draftRefAngleDeg = _liveTool.ReferenceMatchAngleDeg;
+            _lastReferenceScore = 0;
         }
 
-        /// <summary>
-        /// 读取模型设置会话复制图的原始尺寸，供配方兼容校验和发布时写入 Tool XML。
-        /// </summary>
-        /// <param name="width">图像宽度，单位 px。</param>
-        /// <param name="height">图像高度，单位 px。</param>
-        /// <param name="errorMessage">图像为空或 HALCON 读取失败时的原因。</param>
-        /// <returns>尺寸可用于配方校验时返回 true。</returns>
+        private string BuildOnlineReferenceStatusLine(string prefix)
+        {
+            if (_tool.TestMode == TestModes.模板定位)
+            {
+                return $"基准状态：{prefix}，Row={_draftRefRow:F1}, Col={_draftRefCol:F1}, Angle={_draftRefAngleDeg:F2}°";
+            }
+            return $"基准状态：{prefix}，X={_draftInitX:F2}, Y={_draftInitY:F2}";
+        }
+
+        private void RestoreTemplateFeatureSession()
+        {
+            _sessionRestoreMessage = string.Empty;
+            _sizeMismatchNeedsReteach = false;
+            _restoringSession = true;
+            try
+            {
+                if (!TryGetSessionImageSize(out int imageWidth, out int imageHeight, out string imageError))
+                {
+                    _restoredFeatureCount = vml.PositionDetectViewModel.RestoreTemplateFeatures(
+                        Enumerable.Empty<TemplateFeatureDefinition>(), out _);
+                    _sessionRestoreMessage = $"示教图尺寸读取失败：{imageError}";
+                    _sizeMismatchNeedsReteach = true;
+                    return;
+                }
+
+                bool hasSavedFeatures = _publishedTemplateFeatures.Count > 0;
+                bool hasSavedImageSize = _publishedTemplateImageWidth > 0 && _publishedTemplateImageHeight > 0;
+                if (hasSavedFeatures
+                    && hasSavedImageSize
+                    && (_publishedTemplateImageWidth != imageWidth || _publishedTemplateImageHeight != imageHeight))
+                {
+                    _restoredFeatureCount = vml.PositionDetectViewModel.RestoreTemplateFeatures(
+                        Enumerable.Empty<TemplateFeatureDefinition>(), out _);
+                    _sessionRestoreMessage =
+                        $"示教图尺寸已变化（已发布 {_publishedTemplateImageWidth}x{_publishedTemplateImageHeight}px，当前 {imageWidth}x{imageHeight}px）：旧特征坐标不直接套用，请核对并重画模板特征";
+                    _sizeMismatchNeedsReteach = true;
+                    return;
+                }
+
+                _restoredFeatureCount = vml.PositionDetectViewModel.RestoreTemplateFeatures(
+                    CloneTemplateFeatures(_publishedTemplateFeatures),
+                    out _sessionRestoreMessage);
+            }
+            finally
+            {
+                _restoringSession = false;
+            }
+            vml.PositionDetectViewModel.RefreshRegionDisplay(true);
+        }
+
         private bool TryGetSessionImageSize(out int width, out int height, out string errorMessage)
         {
             width = 0;
@@ -150,82 +411,156 @@ namespace BusbarCompressionSystem.Model.FaraVision
             }
         }
 
-        /// <summary>
-        /// 窗口完成加载后显示示教图、已恢复区域和已发布模型轮廓。
-        /// 轮廓显示只提供操作员复核，生产模型句柄和在线判定保持当前状态。
-        /// </summary>
-        /// <param name="sender">模板模型设置窗口。</param>
-        /// <param name="e">WPF 加载事件参数。</param>
         private void WindowX_Loaded(object sender, RoutedEventArgs e)
         {
-            string modelFilename = vml.PositionDetectViewModel.DATA.modelfilename;
-            vml.PositionDetectViewModel.DisplayPublishedModelContours(modelFilename, out string contourSummary);
+            var data = vml.PositionDetectViewModel.DATA;
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_sessionDisposed || _permissionLost || data.IsBusy)
+                {
+                    return;
+                }
+                if (data.PublishState == TemplatePublishState.已发布 && !string.IsNullOrWhiteSpace(data.modelfilename))
+                {
+                    var watch = Stopwatch.StartNew();
+                    bool found = vml.PositionDetectViewModel.DisplayPublishedModelContours(data.modelfilename, out string contourSummary);
+                    vml.Main.WriteInteractionLog("PREVIEW", "PUBLISHED_CONTOURS", found ? "完成" : "未显示",
+                        $"Tool{_tool.Index}, {contourSummary}", watch.ElapsedMilliseconds);
+                    if (found)
+                    {
+                        _detailStatus += "；" + contourSummary;
+                        UpdateModelStatusText();
+                    }
+                }
+            }));
+        }
 
-            var statusParts = new List<string>();
-            if (_restoredFeatureCount > 0)
+        private void WindowX_Closing(object sender, CancelEventArgs e)
+        {
+            var data = vml?.PositionDetectViewModel?.DATA;
+            if (data == null || _permissionLost)
             {
-                statusParts.Add($"已恢复 {_restoredFeatureCount} 个可编辑特征");
+                return;
             }
-            else if (_publishedTemplateFeatures.Count > 0)
+
+            if (data.IsBusy)
             {
-                statusParts.Add(File.Exists(modelFilename)
-                    ? "已发布模型继续运行，原配方保持在 Tool XML"
-                    : "原配方保持在 Tool XML，当前工具等待重新示教并发布");
+                ShowToast("正在预览生成模型或发布，请等待完成后再关闭窗口", "提示", MessageBoxIcon.Warning);
+                e.Cancel = true;
+                return;
             }
-            else if (File.Exists(modelFilename))
+
+            if (data.IsDrawing)
             {
-                statusParts.Add("已发布模型可继续运行，当前工程缺少可编辑特征配方");
+                vml.PositionDetectViewModel.CancelCurrentDraw("关窗取消未完成手势");
+            }
+
+            if (data.PublishState == TemplatePublishState.已发布)
+            {
+                return;
+            }
+
+            MessageBoxResult result;
+            if (data.PublishState == TemplatePublishState.待预览)
+            {
+                result = AskUser(
+                    $"当前模板草稿处于【待预览】：修改尚未预览生成模型，不能直接发布；在线继续使用旧模型。\n" +
+                    "【是】立即预览生成模型（留在本窗口查看结果）；\n" +
+                    "【否】放弃修改并关闭（草稿恢复为在线已发布版本）；\n" +
+                    "【取消】继续编辑。",
+                    "未发布修改（待预览）", MessageBoxButton.YesNoCancel, MessageBoxIcon.Question);
+
+                if (result == MessageBoxResult.Cancel)
+                {
+                    e.Cancel = true;
+                    LogWindowInteraction("CLOSE_CANCEL", "待预览关窗取消");
+                }
+                else if (result == MessageBoxResult.No)
+                {
+                    RevertDraftToPublished("关窗选择放弃草稿", false);
+                }
+                else
+                {
+                    e.Cancel = true;
+                    StartPreviewModel();
+                }
+                return;
+            }
+
+            result = AskUser(
+                $"当前模板草稿有未发布修改（状态：{data.PublishState}），尚未生效；在线继续使用旧模型。\n" +
+                "【是】保存并发布后关闭（成功后下一帧生效）；\n" +
+                "【否】放弃修改并关闭（在线保持上一版）；\n" +
+                "【取消】继续编辑。",
+                "未发布修改", MessageBoxButton.YesNoCancel, MessageBoxIcon.Question);
+
+            if (result == MessageBoxResult.Cancel)
+            {
+                e.Cancel = true;
+                LogWindowInteraction("CLOSE_CANCEL", "未发布关窗取消");
+            }
+            else if (result == MessageBoxResult.Yes)
+            {
+                if (!TryExecutePublish("关窗前保存并发布"))
+                {
+                    e.Cancel = true;
+                }
             }
             else
             {
-                statusParts.Add("请开始圈选模板特征");
+                RevertDraftToPublished("关窗选择放弃草稿", false);
             }
-
-            if (!string.IsNullOrWhiteSpace(_sessionRestoreMessage))
-            {
-                statusParts.Add(_sessionRestoreMessage);
-            }
-            if (!string.IsNullOrWhiteSpace(contourSummary))
-            {
-                statusParts.Add(contourSummary);
-            }
-
-            UpdateModelStatus(string.Join("；", statusParts));
         }
 
-        /// <summary>
-        /// 结束当前模板示教会话并释放临时图像、区域和模型句柄。
-        /// 存在未发布特征修改时先由操作员确认放弃；已保存的 .shm、工具 XML、在线模型句柄和基准数据保持当前状态。
-        /// </summary>
-        /// <param name="sender">模型设置窗口。</param>
-        /// <param name="e">窗口关闭事件参数。</param>
-        private void WindowX_Closing(object sender, System.ComponentModel.CancelEventArgs e)
+        protected override void OnClosed(EventArgs e)
         {
-            var data = vml?.PositionDetectViewModel?.DATA;
-            if (data?.IsTemplateRecipeDirty == true)
+            CleanupSessionResources();
+            base.OnClosed(e);
+        }
+
+        private void CleanupSessionResources()
+        {
+            if (_sessionDisposed)
             {
-                MessageBoxResult result = MessageBoxX.Show(
-                    "当前特征修改尚未保存并发布。关闭窗口会放弃本次编辑，已发布模型继续生效，确认关闭？",
-                    "未发布修改",
-                    MessageBoxButton.YesNo,
-                    MessageBoxIcon.Question,
-                    DefaultButton.NoCancel);
-                if (result != MessageBoxResult.Yes)
+                return;
+            }
+            _sessionDisposed = true;
+
+            try
+            {
+                vml.PositionDetectViewModel.DATA.Objects.CollectionChanged -= OnSessionObjectsChanged;
+                vml.PositionDetectViewModel.DATA.PropertyChanged -= OnDataPropertyChanged;
+
+                var data = vml.PositionDetectViewModel.DATA;
+                vml.PositionDetectViewModel.CancelCurrentDraw("关闭模板示教窗口");
+                vml.PositionDetectViewModel.DisposeTemplateFeatureSession();
+                data.modelID = null;
+                data.CanPublishReferenceOnly = false;
+                data.PublishState = TemplatePublishState.已发布;
+                data.IsTemplateRecipeDirty = false;
+
+                if (_tool != null)
                 {
-                    e.Cancel = true;
-                    return;
+                    _tool.Image?.Dispose();
+                    _tool.Image = null;
+                    _tool.ShapeMatch?.ReleaseModel();
+                }
+
+                var mainWindow = Owner as MainWindow
+                    ?? (Owner as Window)?.Owner as MainWindow
+                    ?? Application.Current?.Windows.OfType<MainWindow>().FirstOrDefault();
+                if (mainWindow != null && ReferenceEquals(mainWindow.ActiveModelWindow, this))
+                {
+                    mainWindow.ActiveModelWindow = null;
                 }
             }
-
-            vml?.PositionDetectViewModel?.DisposeTemplateFeatureSession();
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"模板会话清理异常：{ex.Message}");
+            }
         }
 
-        /// <summary>
-        /// 把当前工具的 PositionROI、角域与分值参数同步到模型设置预览会话。
-        /// 同步前只做显式校验，不修改 ToolModel；预览、设基准与在线检测由此共用同一搜索区域和判定口径。
-        /// </summary>
-        /// <param name="errorMessage">工具、ROI 或参数未就绪时返回操作员可直接处理的原因。</param>
-        /// <returns>true 表示预览参数已同步；false 表示应保持预览与保存入口关闭。</returns>
+        /// <summary>同步草稿 PositionROI、角域与分值到模型预览会话；不再要求草稿与在线参数先一致或先保存工程。</summary>
         private bool TrySyncPreviewMatchSettings(out string errorMessage)
         {
             if (_tool == null || vml?.PositionDetectViewModel?.DATA == null)
@@ -242,8 +577,24 @@ namespace BusbarCompressionSystem.Model.FaraVision
 
             if (_tool.PositionROI == null || !_tool.PositionROI.IsValidRectangle())
             {
-                errorMessage = "模板匹配ROI未设置，请返回工具设置重新选择";
+                SettingForm.TryEnsureDraftDefaultPositionRoi(_tool, out _);
+            }
+
+            if (_tool.PositionROI == null || !_tool.PositionROI.IsValidRectangle())
+            {
+                errorMessage = "模板匹配ROI未设置，请返回工具设置点击“模板匹配ROI-选择”框选搜索范围";
                 return false;
+            }
+
+            if (TryGetSessionImageSize(out int imgW, out int imgH, out _))
+            {
+                var roi = _tool.PositionROI;
+                if (roi.Row1 < 0 || roi.Col1 < 0 || roi.Row2 >= imgH || roi.Col2 >= imgW
+                    || Math.Abs(roi.Row2 - roi.Row1) < 5 || Math.Abs(roi.Col2 - roi.Col1) < 5)
+                {
+                    errorMessage = $"模板匹配 ROI（{roi.Row1},{roi.Col1}）-（{roi.Row2},{roi.Col2}）超出当前草稿示教图（{imgW}x{imgH}px），请返回工具设置重新框选模板匹配 ROI";
+                    return false;
+                }
             }
 
             var data = vml.PositionDetectViewModel.DATA;
@@ -258,468 +609,904 @@ namespace BusbarCompressionSystem.Model.FaraVision
             return true;
         }
 
-        /// <summary>
-        /// 更新当前示教会话的模型状态栏，向操作员反馈圈选、预览、保存和重载结果。
-        /// 状态文字只用于本窗口诊断，不参与在线检测判定或工程持久化。
-        /// </summary>
-        /// <param name="status">当前操作结果或可执行的修正提示。</param>
-        private void UpdateModelStatus(string status)
+        private void SetPublishState(TemplatePublishState state, string detail)
         {
-            _modelStatus = status;
-            ModelStatusText.Text = $"模型状态：{_modelStatus}";
+            var data = vml.PositionDetectViewModel.DATA;
+            data.PublishState = state;
+            data.IsTemplateRecipeDirty = state != TemplatePublishState.已发布;
+            _detailStatus = detail;
+            UpdateModelStatusText();
+            UpdateSecondaryButtonStates();
         }
 
-        /// <summary>
-        /// 同步模型发布结果到状态栏和提示框，使操作员在事务结束后直接看到生效范围与下一步处理。
-        /// 该提示只反馈 Tool XML、.shm、在线句柄和工程快照状态，不改变发布结果。
-        /// </summary>
-        /// <param name="message">发布结果、回退状态和现场处理建议。</param>
-        /// <param name="icon">成功、警告或错误级别，决定提示框的视觉优先级。</param>
+        private void UpdateModelStatus(string status)
+        {
+            _detailStatus = status;
+            UpdateModelStatusText();
+        }
+
+        private void UpdateModelStatusText()
+        {
+            if (ModelStatusText == null)
+            {
+                return;
+            }
+            var data = vml.PositionDetectViewModel.DATA;
+            string text = $"模型状态：[{data.PublishState}] {_detailStatus}";
+            if (!string.IsNullOrWhiteSpace(_referenceStatusLine))
+            {
+                text += "\n" + _referenceStatusLine;
+            }
+            ModelStatusText.Text = text;
+            ModelStatusText.ToolTip = text;
+        }
+
         private void ShowModelPublishResult(string message, MessageBoxIcon icon)
         {
             UpdateModelStatus(message);
-            NoticeBox.Show(message, "模型发布", icon, true, 8000);
+            ShowToast(message, "模型发布", icon);
+        }
+
+        private void ShowToast(string message, string title, MessageBoxIcon icon)
+        {
+            if (NoticeHandler != null)
+            {
+                NoticeHandler(message, title, icon);
+                return;
+            }
+            NoticeBox.Show(message, title, icon, true, 8000);
+        }
+
+        private MessageBoxResult AskUser(string text, string title, MessageBoxButton buttons, MessageBoxIcon icon)
+        {
+            if (DialogPromptHandler != null)
+            {
+                return DialogPromptHandler(text, title, buttons, icon);
+            }
+            return buttons == MessageBoxButton.OK
+                ? MessageBoxX.Show(text, title, buttons, icon)
+                : MessageBoxX.Show(text, title, buttons, icon, DefaultButton.NoCancel);
+        }
+
+        private void LogWindowInteraction(string action, string details)
+        {
+            vml.Main.WriteInteractionLog("MODEL_DRAFT", action, details, $"Tool{_tool?.Index}, 状态={CurrentPublishState}");
+        }
+
+        private void OnSessionObjectsChanged(object sender, NotifyCollectionChangedEventArgs e)
+        {
+            if (_restoringSession || _sessionDisposed || _permissionLost)
+            {
+                return;
+            }
+            var data = vml.PositionDetectViewModel.DATA;
+            data.modelID = null;
+            data.CanPublishReferenceOnly = false;
+            _draftReferenceValid = false;
+            _referenceStatusLine = "基准状态：特征已修改，旧基准对当前草稿已失效（预览成功后自动重设）";
+            SetPublishState(TemplatePublishState.待预览,
+                "特征已修改，发布暂不可用；在线继续使用旧模型。请点【预览生成模型】");
+            LogWindowInteraction("FEATURE_CHANGE", "特征增删改，进入待预览，旧基准失效");
+        }
+
+        private void previewGenerateModel_Click(object sender, RoutedEventArgs e)
+        {
+            StartPreviewModel();
+        }
+
+        private void StartPreviewModel()
+        {
+            var data = vml.PositionDetectViewModel.DATA;
+            if (data.IsDrawing || data.IsBusy || _permissionLost || _sessionDisposed)
+            {
+                vml.Main.WriteInteractionLog("PREVIEW", "PREVIEW_START", "忽略重复点击", $"Tool{_tool.Index}");
+                return;
+            }
+
+            if (!TrySyncPreviewMatchSettings(out string settingsError))
+            {
+                _draftReferenceValid = false;
+                SetPublishState(TemplatePublishState.待预览, settingsError);
+                ShowToast(settingsError, "提示", MessageBoxIcon.Warning);
+                return;
+            }
+
+            data.PublishState = TemplatePublishState.待预览;
+            _draftReferenceValid = false;
+            UpdateModelStatus("正在后台生成模型并搜索，请稍候…");
+            var watch = Stopwatch.StartNew();
+            vml.PositionDetectViewModel.showdetect(success =>
+            {
+                if (_sessionDisposed || _permissionLost)
+                {
+                    return;
+                }
+
+                string summary = data.LastPreviewSummary;
+                if (success)
+                {
+                    ApplyAutoReferenceFromPreview(data);
+                    SetPublishState(TemplatePublishState.待发布,
+                        string.IsNullOrWhiteSpace(summary) ? "预览成功，待发布" : summary + "；待发布（在线仍用旧模型，发布后才生效）");
+                }
+                else
+                {
+                    _draftReferenceValid = false;
+                    data.CanPublishReferenceOnly = false;
+                    _referenceStatusLine = "基准状态：预览未通过，基准未设定；在线旧模型与旧基准继续生效";
+                    SetPublishState(TemplatePublishState.待预览,
+                        (string.IsNullOrWhiteSpace(summary) ? "预览生成未通过" : summary) + "；在线继续使用旧模型");
+                }
+
+                vml.Main.WriteInteractionLog("PREVIEW", "PREVIEW_END", success ? "完成并自动基准" : "未通过",
+                    $"Tool{_tool.Index}, 状态={CurrentPublishState}, {data.LastPreviewSummary}", watch.ElapsedMilliseconds);
+            });
+        }
+
+        private void ApplyAutoReferenceFromPreview(PositionDetect.DATA data)
+        {
+            _lastReferenceScore = data.PreviewRefScore;
+            if (_tool.TestMode == TestModes.模板定位)
+            {
+                _draftRefRow = data.PreviewRefRow;
+                _draftRefCol = data.PreviewRefCol;
+                _draftRefAngleDeg = data.PreviewRefAngleDeg;
+                _draftReferenceValid = true;
+                _referenceStatusLine =
+                    $"基准状态：基准已自动设定（示教图参考位姿 Row={_draftRefRow:F1}, Col={_draftRefCol:F1}, Angle={_draftRefAngleDeg:F2}°，分值={_lastReferenceScore:F3}，待发布）";
+            }
+            else
+            {
+                // 模板匹配基准 InitX/InitY 对应匹配列/行坐标（与在线 DeltaX=col-InitX、DeltaY=row-InitY 口径一致）。
+                _draftInitX = data.PreviewRefCol;
+                _draftInitY = data.PreviewRefRow;
+                _draftReferenceValid = true;
+                _referenceStatusLine =
+                    $"基准状态：基准已自动设定（X={_draftInitX:F2}, Y={_draftInitY:F2}，分值={_lastReferenceScore:F3}，待发布）";
+            }
+        }
+
+        private void exportModel_Click(object sender, RoutedEventArgs e)
+        {
+            TryExecutePublish("保存并发布按钮");
         }
 
         /// <summary>
-        /// 按工具模式配置基准入口。模板定位只从模板图保存参考位姿，避免现场图基准入口写入模板匹配用的 InitX/InitY 后误导在线 ROI 跟随矫正。
+        /// 执行模板发布：不依赖先保存工程，不要求设置草稿与在线 ROI 一致；
+        /// 模型（.shm）、模板特征与基准及匹配参数（XML、在线内存）以及变更的示教图成套提交，失败整套回退。
         /// </summary>
-        private void ConfigureBasePointButtons()
+        internal bool TryExecutePublish(string trigger)
+        {
+            var data = vml.PositionDetectViewModel.DATA;
+            if (_permissionLost || !vml.Main.DataModel.FaraVisionDataModel.Settingmodel.permission)
+            {
+                ShowModelPublishResult("编辑权限已结束，不能发布（未保存草稿按放弃处理）", MessageBoxIcon.Warning);
+                return false;
+            }
+
+            if (data.IsDrawing || data.IsBusy)
+            {
+                ShowToast("当前正在绘制或计算中，请完成后再点发布", "提示", MessageBoxIcon.Warning);
+                LogWindowInteraction("PUBLISH_IGNORED", "绘制或忙碌中忽略重复发布点击");
+                return false;
+            }
+
+            if (data.PublishState == TemplatePublishState.已发布)
+            {
+                ShowToast("当前已是已发布状态，草稿与在线已发布版本一致，无需重复发布", "模型发布", MessageBoxIcon.Info);
+                return false;
+            }
+
+            if (!data.CanSaveModel || !_draftReferenceValid)
+            {
+                string reason = data.PublishState == TemplatePublishState.待预览
+                    ? "当前处于【待预览】：请先点【预览生成模型】，预览成功并自动设定基准后才能发布"
+                    : "当前草稿缺少可发布的预览模型或有效基准，请先预览生成模型";
+                ShowModelPublishResult(reason, MessageBoxIcon.Warning);
+                return false;
+            }
+
+            if (!TrySyncPreviewMatchSettings(out string settingsError))
+            {
+                SetPublishState(TemplatePublishState.发布失败, "发布参数校验未通过，草稿已保留可修正后重试");
+                _referenceStatusLine = BuildDraftReferenceStatusLine("草稿保留");
+                UpdateModelStatusText();
+                ShowModelPublishResult($"发布失败：{settingsError}；旧模型继续在线生效，草稿保留可重试", MessageBoxIcon.Error);
+                return false;
+            }
+
+            if (data.modelID != null)
+            {
+                HObject domain = null;
+                try
+                {
+                    if (!PositionDetect.ViewModel.PositionDetectViewModel.TryBuildDomainFromDefinitions(
+                        vml.PositionDetectViewModel.ExportTemplateFeatureDefinitions(),
+                        out domain, out string domainError))
+                    {
+                        SetPublishState(TemplatePublishState.发布失败, "模板有效域校验未通过，草稿保留可修改后重试");
+                        _referenceStatusLine = BuildDraftReferenceStatusLine("草稿保留");
+                        UpdateModelStatusText();
+                        ShowModelPublishResult($"发布失败：{domainError}；旧模型继续在线生效，草稿保留可重试", MessageBoxIcon.Error);
+                        return false;
+                    }
+                }
+                finally
+                {
+                    domain?.Dispose();
+                }
+            }
+
+            data.IsBusy = true;
+            UpdateModelStatus("正在准备并校验模板模型与基准（XML/SHM/示教图成套提交），请稍候…");
+            var watch = Stopwatch.StartNew();
+            bool published = false;
+            string finalMessage = string.Empty;
+            MessageBoxIcon icon = MessageBoxIcon.Error;
+            try
+            {
+                bool hasNewPreviewModel = data.modelID != null;
+                published = TryPublishTransaction(out string publishError, out bool rollbackClean, out bool imagePublished);
+                if (published)
+                {
+                    double publishedScore = _lastReferenceScore;
+                    string scorePart = publishedScore > 0 ? $", 分值={publishedScore:F3}" : string.Empty;
+                    CaptureOnlineBaseline();
+                    RestoreDraftReferenceFromLive();
+                    data.CanPublishReferenceOnly = false;
+                    data.PublishState = TemplatePublishState.已发布;
+                    data.ROImode = false;
+                    _referenceStatusLine = _tool.TestMode == TestModes.模板定位
+                        ? $"基准状态：已随模型发布生效（Row={_draftRefRow:F1}, Col={_draftRefCol:F1}, Angle={_draftRefAngleDeg:F2}°{scorePart}）"
+                        : $"基准状态：已随模型发布生效（X={_draftInitX:F2}, Y={_draftInitY:F2}{scorePart}）";
+
+                    try
+                    {
+                        (Owner as SettingForm)?.OnModelPublishedFromModelWindow(_liveTool, imagePublished);
+                    }
+                    catch (Exception syncEx)
+                    {
+                        vml.Main.WriteInteractionLog("PUBLISH", "SYNC_SETTING_DRAFT", "异常", syncEx.Message, null, syncEx);
+                    }
+
+                    string imagePart = imagePublished ? "，示教图已同步替换" : string.Empty;
+                    finalMessage =
+                        $"已发布，下一帧生效（Tool{_liveTool.Index} 模型与基准已成套生效{imagePart}；在线下一帧 AOI 使用新模型，窗口保持打开）。";
+                    icon = MessageBoxIcon.Success;
+                    vml.Main.writeLog($"[模板发布] Tool{_liveTool.Index} 已发布，下一帧生效（触发={trigger}）", false);
+                }
+                else
+                {
+                    data.CanPublishReferenceOnly = !hasNewPreviewModel;
+                    _referenceStatusLine = BuildDraftReferenceStatusLine("发布失败，草稿保留");
+                    SetPublishState(TemplatePublishState.发布失败, "发布失败，旧模型继续在线生效，草稿保留可重试");
+                    finalMessage = rollbackClean
+                        ? $"发布失败：{publishError}\n旧模型继续在线生效，未切换版本；草稿保留可重试（可直接再点【保存并发布】或修改后重试）。"
+                        : $"发布失败：{publishError}\n部分文件回退未完全成功，已锁定新模型自动加载并阻止失败版上线！请暂停触发并联系工艺核对模型文件。";
+                    icon = MessageBoxIcon.Error;
+                }
+            }
+            catch (Exception ex)
+            {
+                SetPublishState(TemplatePublishState.发布失败, "发布过程异常，草稿已保留");
+                _referenceStatusLine = BuildDraftReferenceStatusLine("发布异常，草稿保留");
+                UpdateModelStatusText();
+                finalMessage = $"模板发布异常：{ex.Message}；旧模型继续在线生效，草稿保留可重试";
+                vml.Main.WriteInteractionLog("PUBLISH", "PUBLISH_END", "异常", $"Tool{_tool.Index}, 触发={trigger}", watch.ElapsedMilliseconds, ex);
+            }
+            finally
+            {
+                data.IsBusy = false;
+                ShowModelPublishResult(finalMessage, icon);
+                vml.Main.WriteInteractionLog("PUBLISH", "PUBLISH_END", published ? "已发布，下一帧生效" : "失败",
+                    $"Tool{_tool.Index}, 触发={trigger}, {finalMessage}", watch.ElapsedMilliseconds);
+            }
+
+            return published;
+        }
+
+        private string BuildDraftReferenceStatusLine(string tag)
         {
             if (_tool.TestMode == TestModes.模板定位)
             {
-                getinitpositionbymodelimage.Content = "保存定位参考位姿";
-                getinitpositionbymodelimage.ToolTip = "用当前模板图匹配一次；分值须达到合格下限后才保存参考位姿，供在线 ROI 跟随矫正。";
-                getinitpositonfromimagefile.Visibility = Visibility.Collapsed;
-                return;
+                return $"基准状态：{_draftRefRow:F1}/{_draftRefCol:F1}/{_draftRefAngleDeg:F2}°（{tag}）";
             }
-
-            getinitpositionbymodelimage.Content = "用模板图设基准点";
-            getinitpositionbymodelimage.ToolTip = "用当前模板图片匹配一次；分值须达到合格下限后才写入基准X/Y。";
-            getinitpositonfromimagefile.Visibility = Visibility.Visible;
-            getinitpositonfromimagefile.ToolTip = "选择一张现场图片匹配；分值须达到合格下限后才写入基准X/Y。";
+            return $"基准状态：X={_draftInitX:F2}, Y={_draftInitY:F2}（{tag}）";
         }
 
-        /// <summary>
-        /// 按当前工具的生产搜索参数预览模板模型。
-        /// 参数或 ROI 无效时保留原有正式模型并给出修正提示；预览达到合格分后才开放保存入口。
-        /// </summary>
-        /// <param name="sender">预览生成模型按钮。</param>
-        /// <param name="e">WPF 点击事件参数。</param>
-        private void previewGenerateModel_Click(object sender, RoutedEventArgs e)
-        {
-            if (!TrySyncPreviewMatchSettings(out string settingsError))
-            {
-                UpdateModelStatus(settingsError);
-                NoticeBox.Show(settingsError, "提示", MessageBoxIcon.Warning, true, 6000);
-                return;
-            }
-
-            bool success = vml.PositionDetectViewModel.showdetect();
-            string summary = vml.PositionDetectViewModel.DATA.LastPreviewSummary;
-            if (success)
-            {
-                UpdateModelStatus(string.IsNullOrWhiteSpace(summary) ? "已预览生成，待保存模型文件" : summary);
-            }
-            else
-            {
-                UpdateModelStatus(string.IsNullOrWhiteSpace(summary) ? "预览生成失败" : summary);
-            }
-        }
-
-        /// <summary>
-        /// 发布当前预览模型，并让当前工程工具立即切换到已校验的 .shm。
-        /// 工程快照在模型发布成功后同步，工程切换、工具重排或现场恢复时可按同一 Tool 序号取得 XML、示教图和模型文件。
-        /// </summary>
-        /// <param name="sender">模型保存按钮。</param>
-        /// <param name="e">WPF 点击事件参数。</param>
-        private void exportModel_Click(object sender, RoutedEventArgs e)
-        {
-            var data = vml.PositionDetectViewModel.DATA;
-            if (!data.CanSaveModel)
-            {
-                ShowModelPublishResult("请先完成特征圈选并预览生成模型", MessageBoxIcon.Warning);
-                return;
-            }
-
-            if (!TryStageSessionRecipe(out string recipeError))
-            {
-                ShowModelPublishResult(
-                    $"模板配方准备失败：{recipeError}；已发布模型继续生效",
-                    MessageBoxIcon.Warning);
-                return;
-            }
-
-            if (!vml.Main.TrySaveCurrentToolRecipeForModelPublish(_tool, out string xmlError))
-            {
-                RestorePublishedRecipeToTool();
-                ShowModelPublishResult(
-                    $"配方 XML 保存失败：{xmlError}；已发布模型继续生效",
-                    MessageBoxIcon.Error);
-                return;
-            }
-
-            if (!vml.PositionDetectViewModel.OutputModel(out string modelError))
-            {
-                bool rollbackSaved = TryRestorePublishedRecipeXml(out string rollbackError);
-                ShowModelPublishResult(
-                    rollbackSaved
-                        ? $"模型文件发布失败：{modelError}；Tool XML 已恢复，上一次发布模型继续生效"
-                        : $"模型文件发布失败：{modelError}；Tool XML 回退失败：{rollbackError}，当前发布版本需要人工核对",
-                    rollbackSaved ? MessageBoxIcon.Warning : MessageBoxIcon.Error);
-                return;
-            }
-
-            CapturePublishedRecipeBaseline();
-            data.IsTemplateRecipeDirty = false;
-            data.ROImode = false;
-
-            bool loaded = vml.Main.EnsureShapeModelLoaded(_tool, "模型保存后加载", true);
-            bool snapshotSaved = vml.Main.BackupCurrentAoiProjectFilesAfterSave();
-            string filename = System.IO.Path.GetFileName(data.modelfilename);
-            if (loaded && snapshotSaved)
-            {
-                ShowModelPublishResult($"配方与 {filename} 已发布并加载，可继续编辑", MessageBoxIcon.Success);
-            }
-            else if (loaded)
-            {
-                ShowModelPublishResult(
-                    $"配方与 {filename} 已发布并加载；工程快照同步失败，请检查运行日志",
-                    MessageBoxIcon.Warning);
-            }
-            else
-            {
-                ShowModelPublishResult(
-                    $"配方与 {filename} 已发布；在线模型重载失败，请检查运行日志并点击“加载已发布模型”重试",
-                    MessageBoxIcon.Error);
-            }
-        }
-
-        /// <summary>
-        /// 将当前会话区域转换为 ToolModel 配方，作为 XML 与 .shm 发布事务的候选版本。
-        /// 此时只更新内存工具；XML 原子保存和模型发布由调用方依次确认。
-        /// </summary>
-        /// <param name="errorMessage">示教图尺寸或特征集合无效时的可读原因。</param>
-        /// <returns>候选配方已写入当前 ToolModel 时返回 true。</returns>
-        private bool TryStageSessionRecipe(out string errorMessage)
+        private bool TryPublishTransaction(out string errorMessage, out bool rollbackClean, out bool imagePublished)
         {
             errorMessage = string.Empty;
+            rollbackClean = true;
+            imagePublished = false;
+
+            var data = vml.PositionDetectViewModel.DATA;
             if (!TryGetSessionImageSize(out int imageWidth, out int imageHeight, out errorMessage))
             {
                 return false;
             }
 
             List<TemplateFeatureDefinition> features = vml.PositionDetectViewModel.ExportTemplateFeatureDefinitions();
-            if (features.Count == 0)
+            bool hasNewModel = data.modelID != null;
+            if (hasNewModel && features.Count == 0)
             {
                 errorMessage = "当前会话没有可发布的模板特征";
                 return false;
             }
 
+            string officialModelPath = vml.Main.GetShapeModelPath(_liveTool);
+            string projectDir = Path.Combine(
+                vml.Main.DataModel.FaraVisionDataModel.Settingmodel.Prjdir,
+                vml.Main.DataModel.FaraVisionDataModel.Settingmodel.Name);
+            string officialXmlPath = Path.Combine(projectDir, $"Tool{_liveTool.Index}.xml");
+            string officialJpgPath = Path.Combine(projectDir, $"Tool{_liveTool.Index}.jpg");
+
+            // 先在内存构建并校验候选 XML 字节（正式 XML 此时尚未触碰）。
+            if (!vml.Main.TryBuildModelPublishXmlBytes(
+                _liveTool,
+                candidate => ApplyTemplateBundleToCandidate(candidate, features, imageWidth, imageHeight),
+                out byte[] xmlBytes,
+                out string xmlBuildError))
+            {
+                errorMessage = $"候选配方生成失败：{xmlBuildError}";
+                return false;
+            }
+
+            var items = new List<AtomicFileSetItem>
+            {
+                new AtomicFileSetItem
+                {
+                    TargetPath = officialXmlPath,
+                    SourceBytes = xmlBytes
+                }
+            };
+
+            string tempShm = null;
+            string tempJpg = null;
+            string verifyError = string.Empty;
+            try
+            {
+                if (hasNewModel)
+                {
+                    string tempDir = Path.Combine(Path.GetTempPath(), "BusbarCompressionSystem", "PublishCandidates");
+                    Directory.CreateDirectory(tempDir);
+                    tempShm = Path.Combine(tempDir, $"Tool{_liveTool.Index}-{Guid.NewGuid():N}.shm");
+                    if (!vml.PositionDetectViewModel.WriteSessionModelFile(tempShm, out string modelWriteError))
+                    {
+                        errorMessage = $"模型文件暂存/校验失败：{modelWriteError}";
+                        return false;
+                    }
+                    items.Add(new AtomicFileSetItem
+                    {
+                        SourceFilePath = tempShm,
+                        TargetPath = officialModelPath
+                    });
+
+                    tempJpg = Path.Combine(tempDir, $"Tool{_liveTool.Index}-{Guid.NewGuid():N}.jpg");
+                    HOperatorSet.WriteImage(data.image, "jpg", 0, tempJpg);
+                    if (!File.Exists(tempJpg) || !FileBytesEqualToPath(tempJpg, officialJpgPath))
+                    {
+                        items.Add(new AtomicFileSetItem
+                        {
+                            SourceFilePath = tempJpg,
+                            TargetPath = officialJpgPath
+                        });
+                        imagePublished = true;
+                    }
+                }
+
+                if (_liveTool.ShapeMatch == null)
+                {
+                    _liveTool.ShapeMatch = new ShapeMatch();
+                }
+
+                bool committed = AtomicFileSet.TryCommit(
+                    items,
+                    () =>
+                    {
+                        if (hasNewModel && !_liveTool.ShapeMatch.PrepareModelFromDisk(officialModelPath, out string prepError))
+                        {
+                            verifyError = $"候选内存模型校验失败：{prepError}";
+                            return false;
+                        }
+                        if (!vml.Main.BackupCurrentAoiProjectFilesAfterSave())
+                        {
+                            verifyError = "工程快照备份未确认";
+                            return false;
+                        }
+                        return true;
+                    },
+                    message => vml.Main.writeLog(message, true),
+                    out string commitError,
+                    out bool allOriginalRestored);
+
+                if (!committed)
+                {
+                    rollbackClean = allOriginalRestored;
+                    imagePublished = false;
+                    _liveTool.ShapeMatch.DiscardPendingModel();
+                    if (!allOriginalRestored)
+                    {
+                        // 回退未完全确认：禁止按磁盘 mtime 自动加载可能残留的新版/失败版 .shm。
+                        _liveTool.ShapeMatch.BlockAutoReloadFromDisk();
+                        vml.Main.WriteInteractionLog("PUBLISH", "SHM_ROLLBACK", "失败并锁定自动加载", commitError);
+                    }
+                    else
+                    {
+                        // 磁盘已恢复旧 SHM，对齐时间戳避免执行前加载重复热读；在线内存句柄始终未动。
+                        _liveTool.ShapeMatch.SyncLoadedWriteTimeToDisk();
+                    }
+                    errorMessage = string.IsNullOrWhiteSpace(verifyError)
+                        ? commitError
+                        : $"{verifyError}（{commitError}）";
+                    return false;
+                }
+
+                // 文件与候选句柄均已确认：此时 UI 线程原子地更新在线工具的模板套装字段。
+                CommitPublishedTemplateBundleToLive(features, imageWidth, imageHeight, imagePublished, officialJpgPath);
+                data.modelfilename = officialModelPath;
+                return true;
+            }
+            finally
+            {
+                TryDeleteQuietly(tempShm);
+                TryDeleteQuietly(tempJpg);
+            }
+        }
+
+        private void ApplyTemplateBundleToCandidate(
+            ToolModel candidate, List<TemplateFeatureDefinition> features, int imageWidth, int imageHeight)
+        {
+            candidate.TemplateFeatures = CloneTemplateFeatures(features);
+            candidate.TemplateFeatureImageWidth = imageWidth;
+            candidate.TemplateFeatureImageHeight = imageHeight;
+            candidate.PositionROI = CloneRoi(_tool.PositionROI);
+            candidate.AllowAngleDelta = _tool.AllowAngleDelta;
+            candidate.MinScore = _tool.MinScore;
+            candidate.CandidateMinScore = _tool.CandidateMinScore;
+            ApplyDraftReferenceTo(candidate);
+        }
+
+        private void ApplyDraftReferenceTo(ToolModel target)
+        {
+            if (target == null)
+            {
+                return;
+            }
+            if (_tool.TestMode == TestModes.模板定位)
+            {
+                target.ReferenceMatchRow = _draftRefRow;
+                target.ReferenceMatchCol = _draftRefCol;
+                target.ReferenceMatchAngleDeg = _draftRefAngleDeg;
+                target.ReferencePoseConfigured = true;
+            }
+            else
+            {
+                target.InitX = _draftInitX;
+                target.InitY = _draftInitY;
+            }
+        }
+
+        private void CommitPublishedTemplateBundleToLive(
+            List<TemplateFeatureDefinition> features, int imageWidth, int imageHeight, bool replaceImage, string officialJpgPath)
+        {
+            _liveTool.TemplateFeatures = CloneTemplateFeatures(features);
+            _liveTool.TemplateFeatureImageWidth = imageWidth;
+            _liveTool.TemplateFeatureImageHeight = imageHeight;
+            _liveTool.PositionROI = CloneRoi(_tool.PositionROI);
+            _liveTool.AllowAngleDelta = _tool.AllowAngleDelta;
+            _liveTool.MinScore = _tool.MinScore;
+            _liveTool.CandidateMinScore = _tool.CandidateMinScore;
+            ApplyDraftReferenceTo(_liveTool);
+
+            if (replaceImage && MainViewModel.IsValidHalconImage(vml.PositionDetectViewModel.DATA.image))
+            {
+                HOperatorSet.CopyImage(vml.PositionDetectViewModel.DATA.image, out HObject newLiveImage);
+                HObject oldImage = _liveTool.Image;
+                _liveTool.Image = newLiveImage;
+                oldImage?.Dispose();
+
+                BitmapSource thumbnail = vml.Main.CreateFrozenBitmapSourceFromImage(newLiveImage, true);
+                if (thumbnail != null)
+                {
+                    _liveTool.BitmapSource = thumbnail;
+                    _liveTool.CurrentBitmapSource = thumbnail;
+                }
+                _liveTool.CurrentBitmapFileName = officialJpgPath;
+            }
+
+            // 同步 _tool 内持久化模板字段，保持本窗口私有快照与在线一致（引用仍各自独立）。
             _tool.TemplateFeatures = CloneTemplateFeatures(features);
             _tool.TemplateFeatureImageWidth = imageWidth;
             _tool.TemplateFeatureImageHeight = imageHeight;
-            return true;
         }
 
-        /// <summary>
-        /// 将当前 ToolModel 恢复为本窗口最近一次发布成功的模板配方。
-        /// 用于候选 XML 保存失败或 .shm 发布失败后的内存回退，不改变在线模型句柄。
-        /// </summary>
-        private void RestorePublishedRecipeToTool()
+        private static ROI CloneRoi(ROI roi)
         {
-            _tool.TemplateFeatures = CloneTemplateFeatures(_publishedTemplateFeatures);
-            _tool.TemplateFeatureImageWidth = _publishedTemplateImageWidth;
-            _tool.TemplateFeatureImageHeight = _publishedTemplateImageHeight;
+            if (roi == null)
+            {
+                return null;
+            }
+            return new ROI
+            {
+                Type = roi.Type,
+                Row1 = roi.Row1,
+                Row2 = roi.Row2,
+                Col1 = roi.Col1,
+                Col2 = roi.Col2,
+                CircleCenterRow = roi.CircleCenterRow,
+                CircleCenterCol = roi.CircleCenterCol,
+                CircleRadius = roi.CircleRadius
+            };
         }
 
-        /// <summary>
-        /// 在 .shm 发布失败后把 Tool XML 恢复到最近一次发布配方，使工程 XML 与继续生效的模型文件保持同一版本。
-        /// </summary>
-        /// <param name="errorMessage">恢复保存失败时的工程保护或文件系统原因。</param>
-        /// <returns>ToolModel 内存与对应 Tool XML 均恢复完成时返回 true。</returns>
-        private bool TryRestorePublishedRecipeXml(out string errorMessage)
+        private static bool FileBytesEqualToPath(string firstPath, string secondPath)
         {
-            RestorePublishedRecipeToTool();
-            return vml.Main.TrySaveCurrentToolRecipeForModelPublish(_tool, out errorMessage);
+            if (!File.Exists(secondPath))
+            {
+                return false;
+            }
+            try
+            {
+                var a = new FileInfo(firstPath);
+                var b = new FileInfo(secondPath);
+                if (a.Length != b.Length)
+                {
+                    return false;
+                }
+                byte[] ba = File.ReadAllBytes(firstPath);
+                byte[] bb = File.ReadAllBytes(secondPath);
+                for (int i = 0; i < ba.Length; i++)
+                {
+                    if (ba[i] != bb[i])
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
-        /// <summary>
-        /// 检查当前工具是否已有可用的 PositionROI，作为模板图和现场图设基准的共同搜索范围。
-        /// </summary>
-        /// <returns>ROI 可用于匹配返回 true；未设置时显示操作提示并返回 false。</returns>
+        private static void TryDeleteQuietly(string path)
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+            catch
+            {
+                // 临时文件清理失败不影响结果
+            }
+        }
+
         private bool EnsurePositionRoiReady()
         {
             var roi = _tool.PositionROI;
-            if (roi == null || !roi.IsValidRectangle())
+            bool roiOk = roi != null && roi.IsValidRectangle();
+            if (roiOk && TryGetSessionImageSize(out int w, out int h, out _))
             {
-                string message = "模板匹配ROI未设置，请先在工具设置界面点击“模板匹配ROI-选择”，框选搜索范围后再设基准点。";
-                UpdateModelStatus("请先设置模板匹配ROI");
-                NoticeBox.Show(message, "提示", MessageBoxIcon.Warning, true, 6000);
-                return false;
+                roiOk = roi.Row1 >= 0 && roi.Col1 >= 0 && roi.Row2 < h && roi.Col2 < w
+                    && Math.Abs(roi.Row2 - roi.Row1) >= 5 && Math.Abs(roi.Col2 - roi.Col1) >= 5;
             }
 
+            if (!roiOk)
+            {
+                string message = "模板匹配ROI未设置或超出当前示教图范围，请先返回工具设置框选模板匹配 ROI。";
+                UpdateModelStatus(message);
+                ShowToast(message, "提示", MessageBoxIcon.Warning);
+                return false;
+            }
             return true;
         }
 
         /// <summary>
-        /// 同步显示设基准结果到状态栏和提示框，便于操作员在当前窗口完成确认与修正。
+        /// 高级次级按钮“重新校准基准”：先弹确认讲清后果，确认后用当前示教标准图重新定零点。
+        /// 只写本窗口草稿基准并进入待发布，不写在线、不写 XML、不改 SettingForm 草稿，发布后才生效。
         /// </summary>
-        /// <param name="message">设基准结果或失败原因。</param>
-        /// <param name="icon">提示框图标；成功流程传入 Success。</param>
-        private void ShowBasePointResult(string message, MessageBoxIcon icon = MessageBoxIcon.Warning)
+        private void recalibrateBase_Click(object sender, RoutedEventArgs e)
         {
-            UpdateModelStatus(message);
-            NoticeBox.Show(message, "提示", icon, true, 6000);
-        }
-
-        /// <summary>
-        /// 使用当前工具的角域与候选搜索下限执行一次匹配，供设基准/参考位姿写入。
-        /// 搜索范围与在线检测共用 PositionROI 和 ShapeMatch 固定参数；合格线门禁由调用方在写入前单独检查。
-        /// </summary>
-        /// <param name="image">待匹配图像，坐标单位为 px；该方法不接管图像生命周期。</param>
-        /// <param name="tool">当前 AOI 工具配置，提供 PositionROI、角域和分值参数。</param>
-        /// <returns>HALCON 匹配结果，含候选点、耗时与失败原因。</returns>
-        /// <exception cref="InvalidOperationException">当前工具的角域或分值参数无效时抛出，由设基准入口显示操作员提示。</exception>
-        private ShapeMatch.Result MatchWithToolSettings(HObject image, ToolModel tool)
-        {
-            if (!tool.TryValidateShapeMatchParameters(out string parameterError))
+            var data = vml.PositionDetectViewModel.DATA;
+            if (data.IsDrawing || data.IsBusy || _permissionLost || _sessionDisposed)
             {
-                throw new InvalidOperationException($"模板匹配参数无效：{parameterError}");
+                return;
+            }
+            if (!vml.Main.DataModel.FaraVisionDataModel.Settingmodel.permission)
+            {
+                ShowToast("编辑权限已结束，不能校准基准", "权限已回收", MessageBoxIcon.Warning);
+                return;
             }
 
-            ShapeMatch.GetFindShapeModelAngles(tool.AllowAngleDelta, out double angleStartDeg, out double angleExtentDeg);
-            return tool.ShapeMatch.Match(
-                image,
-                1,
-                tool.PositionROI.Row1,
-                tool.PositionROI.Col1,
-                tool.PositionROI.Row2,
-                tool.PositionROI.Col2,
-                angleStartDeg,
-                angleExtentDeg,
-                true,
-                tool.CandidateMinScore);
+            MessageBoxResult confirm = AskUser(
+                "【高级操作】重新校准基准将用当前示教标准图重新匹配并重新定义零点基准。\n\n" +
+                "后果说明：\n" +
+                "1. 新基准确认后只进入“待发布”草稿，不会立即改动在线产线；\n" +
+                "2. 点“保存并发布”后下一帧生效：新零点替代旧零点，匹配偏差与下游 ROI 跟随框会随新零点整体偏移。\n\n" +
+                "确认继续校准基准吗？",
+                "确认重新校准基准", MessageBoxButton.YesNo, MessageBoxIcon.Warning);
+
+            if (confirm != MessageBoxResult.Yes)
+            {
+                LogWindowInteraction("BASE_CALIBRATE_CANCEL", "操作员取消重新校准基准");
+                UpdateModelStatus("已取消重新校准基准，当前草稿基准与状态不变");
+                return;
+            }
+
+            if (!TryRecalibrateBasePointDraft(out string message))
+            {
+                ShowModelPublishResult(message, MessageBoxIcon.Warning);
+                return;
+            }
+
+            ShowToast(message, "重新校准基准", MessageBoxIcon.Success);
         }
 
-        /// <summary>
-        /// 检查匹配候选是否达到合格分值，达到才允许写入基准或参考位姿。
-        /// 位置偏差不在此判定：设基准本身用于定义零点。
-        /// </summary>
-        /// <param name="tool">当前工具，读取工程已校验的合格分值下限。</param>
-        /// <param name="score">候选分值（0~1）。</param>
-        /// <param name="errorMessage">未达合格线时的操作员提示。</param>
-        /// <returns>达到合格线返回 true。</returns>
-        private static bool TryAcceptScoreForBasePoint(ToolModel tool, double score, out string errorMessage)
+        internal bool TryRecalibrateBasePointDraft(out string resultMessage)
         {
-            if (score < tool.MinScore)
+            resultMessage = string.Empty;
+            var data = vml.PositionDetectViewModel.DATA;
+            if (data.PublishState == TemplatePublishState.待预览)
             {
-                errorMessage = $"分值低于合格下限({score:F3} < {tool.MinScore:F3})，未写入基准/参考位姿";
+                resultMessage = "当前特征/示教图处于【待预览】，旧模型与新特征不匹配；请先点【预览生成模型】（预览成功会自动设定基准）。";
+                return false;
+            }
+            if (!EnsurePositionRoiReady())
+            {
+                resultMessage = "请先在工具设置中框选有效的模板匹配 ROI";
+                return false;
+            }
+            if (!_tool.TryValidateShapeMatchParameters(out string parameterError))
+            {
+                resultMessage = $"模板匹配参数无效：{parameterError}";
                 return false;
             }
 
-            errorMessage = null;
-            return true;
-        }
-
-        /// <summary>
-        /// 使用当前模板图执行匹配并写入业务基准。
-        /// 模板定位模式保存参考行列与角度，模板匹配模式保存基准 X/Y；两条路径共用 PositionROI、角域、候选分和合格分门禁。
-        /// </summary>
-        /// <param name="sender">模板图设基准或保存定位参考位姿按钮。</param>
-        /// <param name="e">WPF 点击事件参数。</param>
-        private void getinitpositionbymodelimage_Click(object sender, RoutedEventArgs e)
-        {
+            ShapeMatch candidateSm = null;
+            string tempShm = null;
             try
             {
-                if (!EnsurePositionRoiReady())
+                candidateSm = new ShapeMatch();
+                string modelSourcePath;
+                if (data.modelID != null)
                 {
-                    return;
-                }
-
-                var tool = _tool;
-                var shapmatchresult = MatchWithToolSettings(tool.Image, tool);
-
-                var Result_Data = tool.ShapeMatch.Analysis_Result(shapmatchresult);
-                if (!shapmatchresult.IsSuccess)
-                {
-                    ShowBasePointResult(string.IsNullOrWhiteSpace(shapmatchresult.ErrorInfo)
-                        ? "模板图设基准点失败：匹配结果为空"
-                        : $"模板图设基准点失败：{shapmatchresult.ErrorInfo}");
-                    return;
-                }
-
-                if (shapmatchresult.points == null || shapmatchresult.points.Count == 0)
-                {
-                    ShowBasePointResult(string.IsNullOrWhiteSpace(shapmatchresult.ErrorInfo)
-                        ? "模板图设基准点失败：未找到候选"
-                        : $"模板图设基准点失败：{shapmatchresult.ErrorInfo}");
-                    return;
-                }
-
-                var firstPoint = shapmatchresult.points[0];
-                if (!TryAcceptScoreForBasePoint(tool, firstPoint.score, out string scoreError))
-                {
-                    ShowBasePointResult($"模板图设基准点失败：{scoreError}");
-                    return;
-                }
-
-                if (tool.TestMode == TestModes.模板定位)
-                {
-                    tool.ReferenceMatchRow = firstPoint.row;
-                    tool.ReferenceMatchCol = firstPoint.column;
-                    tool.ReferenceMatchAngleDeg = firstPoint.angle * 180.0 / Math.PI;
-                    tool.ReferencePoseConfigured = true;
-                    ShowBasePointResult(
-                        $"参考位姿已保存：Row={firstPoint.row:F1}, Col={firstPoint.column:F1}, Angle={tool.ReferenceMatchAngleDeg:F2}deg, 分值={firstPoint.score:F3}, 耗时={shapmatchresult.ElapsedMs}ms",
-                        MessageBoxIcon.Success);
-                    return;
-                }
-
-                if (Result_Data != null)
-                {
-                    tool.InitX = Result_Data.X_actual;
-                    tool.InitY = Result_Data.Y_actual;
-                    ShowBasePointResult(
-                        $"模板图基准点已更新：X={Result_Data.X_actual:F2}, Y={Result_Data.Y_actual:F2}, 分值={Result_Data.score:F3}, 角度={Result_Data.angle * 180.0 / Math.PI:F2}°, 耗时={shapmatchresult.ElapsedMs}ms",
-                        MessageBoxIcon.Success);
+                    // 会话已有预览模型：用同一模型校准基准，保证模型与基准配套。
+                    string tempDir = Path.Combine(Path.GetTempPath(), "BusbarCompressionSystem", "BaseCalibrate");
+                    Directory.CreateDirectory(tempDir);
+                    tempShm = Path.Combine(tempDir, $"base-{Guid.NewGuid():N}.shm");
+                    if (!vml.PositionDetectViewModel.WriteSessionModelFile(tempShm, out string writeErr))
+                    {
+                        resultMessage = $"会话模型临时导出失败：{writeErr}";
+                        return false;
+                    }
+                    modelSourcePath = tempShm;
                 }
                 else
                 {
-                    ShowBasePointResult("模板图设基准点失败：匹配结果为空");
+                    modelSourcePath = vml.Main.GetShapeModelPath(_liveTool);
+                    if (!File.Exists(modelSourcePath))
+                    {
+                        resultMessage = "当前工具没有已发布模型文件，且本会话未预览新模型；请先预览生成模型";
+                        return false;
+                    }
                 }
+
+                if (!candidateSm.init(modelSourcePath))
+                {
+                    resultMessage = "校准基准用模型句柄加载失败";
+                    return false;
+                }
+
+                ShapeMatch.GetFindShapeModelAngles(_tool.AllowAngleDelta, out double angleStartDeg, out double angleExtentDeg);
+                var roi = _tool.PositionROI;
+                var match = candidateSm.Match(
+                    data.image, 1,
+                    roi.Row1, roi.Col1, roi.Row2, roi.Col2,
+                    angleStartDeg, angleExtentDeg,
+                    false, _tool.CandidateMinScore);
+
+                if (!match.IsSuccess || match.points == null || match.points.Count == 0)
+                {
+                    resultMessage = $"基准校准匹配失败：{match.ErrorInfo ?? "未找到候选"}";
+                    return false;
+                }
+
+                var first = match.points[0];
+                if (first.score < _tool.MinScore)
+                {
+                    resultMessage = $"基准校准分值低于合格下限（{first.score:F3} < {_tool.MinScore:F3}），未修改草稿基准";
+                    return false;
+                }
+
+                _lastReferenceScore = first.score;
+                if (_tool.TestMode == TestModes.模板定位)
+                {
+                    _draftRefRow = first.row;
+                    _draftRefCol = first.column;
+                    _draftRefAngleDeg = first.angle * 180.0 / Math.PI;
+                    _draftReferenceValid = true;
+                    _tool.ReferenceMatchRow = _draftRefRow;
+                    _tool.ReferenceMatchCol = _draftRefCol;
+                    _tool.ReferenceMatchAngleDeg = _draftRefAngleDeg;
+                    _tool.ReferencePoseConfigured = true;
+                    _referenceStatusLine =
+                        $"基准状态：已重新校准待发布（Row={_draftRefRow:F1}, Col={_draftRefCol:F1}, Angle={_draftRefAngleDeg:F2}°，分值={first.score:F3}）";
+                }
+                else
+                {
+                    _draftInitX = first.column;
+                    _draftInitY = first.row;
+                    _draftReferenceValid = true;
+                    _tool.InitX = _draftInitX;
+                    _tool.InitY = _draftInitY;
+                    _referenceStatusLine =
+                        $"基准状态：已重新校准待发布（X={_draftInitX:F2}, Y={_draftInitY:F2}，分值={first.score:F3}）";
+                }
+
+                // 未预览新模型时属于“只校准基准”高级路径，允许不生成新 SHM 仅发布参考位姿。
+                data.CanPublishReferenceOnly = data.modelID == null;
+                SetPublishState(TemplatePublishState.待发布,
+                    $"基准已重新校准（用当前示教标准图，分值={first.score:F3}，耗时={match.ElapsedMs}ms）；点【保存并发布】后下一帧生效，在线仍用旧基准");
+                LogWindowInteraction("BASE_CALIBRATE", $"确认校准基准成功，进入待发布，分值={first.score:F3}");
+                resultMessage = $"重新校准基准成功（分值={first.score:F3}）：已进入【待发布】，在线继续使用旧基准，点击【保存并发布】后下一帧生效。";
+                return true;
             }
             catch (Exception ex)
             {
-                ShowBasePointResult($"模板图设基准点异常：{ex.Message}");
+                resultMessage = $"基准校准异常：{ex.Message}";
+                return false;
+            }
+            finally
+            {
+                candidateSm?.ReleaseModel();
+                TryDeleteQuietly(tempShm);
+            }
+        }
+
+        private void revertModelDraft_Click(object sender, RoutedEventArgs e)
+        {
+            var data = vml.PositionDetectViewModel.DATA;
+            if (data.PublishState == TemplatePublishState.已发布 && !data.IsDrawing)
+            {
+                ShowToast("当前已是已发布状态，草稿与在线版本一致", "提示", MessageBoxIcon.Info);
+                return;
+            }
+
+            MessageBoxResult confirm = AskUser(
+                "确定放弃本窗口未发布的特征与基准修改吗？\n放弃后草稿恢复为在线当前已发布版本（回到“已发布”），在线模型与工程文件不变。",
+                "放弃未发布修改", MessageBoxButton.YesNo, MessageBoxIcon.Question);
+            if (confirm == MessageBoxResult.Yes)
+            {
+                RevertDraftToPublished("操作员点击放弃未发布修改");
             }
         }
 
         /// <summary>
-        /// 使用操作员选择的现场图片写入模板匹配基准 X/Y。
-        /// 图片只服务本次设基准并在完成后释放；模板定位参考位姿继续由模板图入口维护。
+        /// 把在线已发布版本复印回本窗口草稿，回到“已发布”状态；在线模型、XML、SHM 均不被本操作改动。
         /// </summary>
-        /// <param name="sender">现场图设基准按钮。</param>
-        /// <param name="e">WPF 点击事件参数。</param>
-        private void getinitpositonfromimagefile_Click(object sender, RoutedEventArgs e)
+        internal bool RevertDraftToPublished(string reason)
         {
+            return RevertDraftToPublished(reason, true);
+        }
+
+        private bool RevertDraftToPublished(string reason, bool showContours)
+        {
+            var data = vml.PositionDetectViewModel.DATA;
+            _restoringSession = true;
             try
             {
-                var tool = _tool;
-                if (tool.TestMode == TestModes.模板定位)
+                // 会话示教图恢复为在线当前正式示教图，保证特征坐标基准一致。
+                if (MainViewModel.IsValidHalconImage(_liveTool.Image))
                 {
-                    ShowBasePointResult("模板定位参考位姿请使用模板图保存，现场图入口仅用于模板匹配基准X/Y。");
-                    return;
+                    HObject restored = null;
+                    HOperatorSet.CopyImage(_liveTool.Image, out restored);
+                    data.image?.Dispose();
+                    data.image = restored;
                 }
 
-                if (!EnsurePositionRoiReady())
-                {
-                    return;
-                }
+                data.modelID = null;
+                data.CanPublishReferenceOnly = false;
+                int restoredCount = vml.PositionDetectViewModel.RestoreTemplateFeatures(
+                    CloneTemplateFeatures(_publishedTemplateFeatures), out string warning);
+                _restoredFeatureCount = restoredCount;
+                _sizeMismatchNeedsReteach = false;
+                _sessionRestoreMessage = warning;
+            }
+            finally
+            {
+                _restoringSession = false;
+            }
 
-                OpenFileDialog ofd = new OpenFileDialog();
-                ofd.Filter = "图片文件|*.jpg;*.jpeg;*.bmp;*.png|JPG文件|*.jpg;*.jpeg|BMP文件|*.bmp|PNG文件|*.png";
-                if (ofd.ShowDialog() == true)
-                {
-                    HObject image = null;
-                    try
-                    {
-                        HOperatorSet.ReadImage(out image, ofd.FileName);
-
-                        var shapmatchresult = MatchWithToolSettings(image, tool);
-
-                        var Result_Data = tool.ShapeMatch.Analysis_Result(shapmatchresult);
-                        if (!shapmatchresult.IsSuccess)
-                        {
-                            ShowBasePointResult(string.IsNullOrWhiteSpace(shapmatchresult.ErrorInfo)
-                                ? "现场图设基准点失败：匹配结果为空"
-                                : $"现场图设基准点失败：{shapmatchresult.ErrorInfo}");
-                            return;
-                        }
-
-                        if (shapmatchresult.points == null || shapmatchresult.points.Count == 0)
-                        {
-                            ShowBasePointResult(string.IsNullOrWhiteSpace(shapmatchresult.ErrorInfo)
-                                ? "现场图设基准点失败：未找到候选"
-                                : $"现场图设基准点失败：{shapmatchresult.ErrorInfo}");
-                            return;
-                        }
-
-                        if (!TryAcceptScoreForBasePoint(tool, shapmatchresult.points[0].score, out string scoreError))
-                        {
-                            ShowBasePointResult($"现场图设基准点失败：{scoreError}");
-                            return;
-                        }
-
-                        if (Result_Data != null)
-                        {
-                            tool.InitX = Result_Data.X_actual;
-                            tool.InitY = Result_Data.Y_actual;
-                            ShowBasePointResult(
-                                $"现场图基准点已更新：X={Result_Data.X_actual:F2}, Y={Result_Data.Y_actual:F2}, 分值={Result_Data.score:F3}, 角度={Result_Data.angle * 180.0 / Math.PI:F2}°, 耗时={shapmatchresult.ElapsedMs}ms",
-                                MessageBoxIcon.Success);
-                        }
-                        else
-                        {
-                            ShowBasePointResult("现场图设基准点失败：匹配结果为空");
-                        }
-                    }
-                    finally
-                    {
-                        image?.Dispose();
-                    }
-                }
-
+            // 同步通知外层工具设置草稿：若其内换过未保存示教图，一并恢复为在线示教图与 ROI，避免下次重开又回到待预览。
+            try
+            {
+                (Owner as SettingForm)?.OnModelDraftRevertedToOnline();
             }
             catch (Exception ex)
             {
-                ShowBasePointResult($"现场图设基准点异常：{ex.Message}");
+                vml.Main.WriteInteractionLog("MODEL_DRAFT", "REVERT_SETTING_SYNC", "异常", ex.Message, null, ex);
             }
+
+            RestoreDraftReferenceFromLive();
+            _draftReferenceValid = true;
+            _referenceStatusLine = BuildOnlineReferenceStatusLine("在线基准（放弃后恢复）");
+            SetPublishState(TemplatePublishState.已发布,
+                string.IsNullOrWhiteSpace(_sessionRestoreMessage)
+                    ? "已放弃未发布修改，草稿已恢复为在线当前已发布版本（已发布）"
+                    : $"已恢复为在线已发布版本；{_sessionRestoreMessage}");
+
+            if (showContours && File.Exists(data.modelfilename))
+            {
+                vml.PositionDetectViewModel.DisplayPublishedModelContours(data.modelfilename, out _);
+            }
+            else if (showContours)
+            {
+                vml.PositionDetectViewModel.RefreshRegionDisplay(true);
+            }
+
+            LogWindowInteraction("DRAFT_REVERT", $"放弃未发布草稿回到已发布；原因={reason}");
+            return true;
         }
 
         /// <summary>
-        /// 由操作员手动重载当前工具的工程模型。
-        /// 手动入口跳过文件时间判断；文件缺失或损坏时保留当前可用内存模型，并把现场可执行状态明确反馈给操作员。
+        /// “加载已发布模型”：把在线当前已发布版本（特征、基准、示教图）复印回草稿并回到已发布，同时显示已发布模型轮廓。
         /// </summary>
-        /// <param name="sender">加载当前模型按钮。</param>
-        /// <param name="e">WPF 点击事件参数。</param>
         private void loadshmfromfile_Click(object sender, RoutedEventArgs e)
         {
-            try
+            var data = vml.PositionDetectViewModel.DATA;
+            if (data.IsDrawing || data.IsBusy || _permissionLost)
             {
-                var tool = _tool;
-                if (tool == null)
+                return;
+            }
+
+            if (data.PublishState != TemplatePublishState.已发布)
+            {
+                MessageBoxResult confirm = AskUser(
+                    "当前窗口有未发布修改。加载已发布模型会用在线已发布版本（特征、基准、示教图）覆盖本窗口草稿并回到【已发布】。\n确认加载吗？",
+                    "加载已发布模型", MessageBoxButton.YesNo, MessageBoxIcon.Question);
+                if (confirm != MessageBoxResult.Yes)
                 {
-                    UpdateModelStatus("当前工具未就绪");
                     return;
                 }
-
-                string shmfilename = vml.Main.GetShapeModelPath(tool);
-                bool fileExists = File.Exists(shmfilename);
-                bool loaded = vml.Main.EnsureShapeModelLoaded(tool, "手动重载", true);
-                if (fileExists && loaded)
-                {
-                    vml.PositionDetectViewModel.DisplayPublishedModelContours(shmfilename, out string contourSummary);
-                    UpdateModelStatus($"已重载 {System.IO.Path.GetFileName(shmfilename)}；{contourSummary}");
-                }
-                else if (!fileExists && tool.ShapeMatch.ModelLoaded)
-                {
-                    UpdateModelStatus("模型文件不存在，当前继续使用已加载模型");
-                }
-                else
-                {
-                    UpdateModelStatus("重载失败，请检查模型文件和运行日志");
-                }
             }
-            catch (Exception ex)
+
+            string shmPath = vml.Main.GetShapeModelPath(_liveTool);
+            RevertDraftToPublished("点击加载已发布模型", false);
+            string contourSummary = string.Empty;
+            bool found = false;
+            if (File.Exists(shmPath))
             {
-                UpdateModelStatus($"重载异常：{ex.Message}");
-                vml?.Main?.writeLog($"[模板模型重载] 异常：{ex.Message}", true);
+                found = vml.PositionDetectViewModel.DisplayPublishedModelContours(shmPath, out contourSummary);
             }
-
+            if (!found)
+            {
+                contourSummary = File.Exists(shmPath)
+                    ? "已加载在线已发布配方（轮廓预览未匹配到候选）"
+                    : "当前工具尚无 .shm 文件，已复印在线特征与基准草稿";
+            }
+            else
+            {
+                contourSummary = "已加载已发布模型（在线版本已复印回草稿）；" + contourSummary;
+            }
+            UpdateModelStatus(contourSummary);
+            vml.Main.WriteInteractionLog("PREVIEW", "LOAD_PUBLISHED", found ? "完成" : "无轮廓",
+                $"Tool{_tool.Index}, {contourSummary}");
         }
 
+        // 旧版 XAML 生成的 .g.cs 兼容入口（新 XAML 已移除这两个主按钮，统一走“重新校准基准”流程）。
+        private void getinitpositionbymodelimage_Click(object sender, RoutedEventArgs e)
+        {
+            recalibrateBase_Click(sender, e);
+        }
 
-
+        private void getinitpositonfromimagefile_Click(object sender, RoutedEventArgs e)
+        {
+            recalibrateBase_Click(sender, e);
+        }
     }
 }

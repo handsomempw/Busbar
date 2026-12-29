@@ -8,40 +8,170 @@ using System.Diagnostics;
 using System.IO;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading.Tasks;
+using System.Windows;
 
 namespace PositionDetect.ViewModel
 {
     /// <summary>
     /// 模板特征圈选、预览生成与模型导出 ViewModel。
     /// 负责模型设置窗口内的包含区/排除矩形示教；在线 FindShapeModel 仍由主工程 ShapeMatch 加载已保存的 .shm。
+    /// 绘制交互基于 HWindowControlWPF 非阻塞鼠标事件状态机，不使用 HALCON 模态 DrawRectangle1/DrawCircle。
     /// </summary>
     public class PositionDetectViewModel : ViewModelBase
     {
         public DATA DATA { get; set; } = new DATA();
 
+        /// <summary>会话版本号：关闭、切配方或异步预览返回时用于丢弃过期结果。</summary>
+        private int _sessionVersion;
+
+        /// <summary>当前正在拖动的轻量草稿轮廓，由本会话独占并在完成/取消/关闭时释放。</summary>
+        private HObject _draftPreview;
+
+        /// <summary>会话内撤销栈：头部为最新快照、尾部淘汰最老快照，只保存纯几何定义。</summary>
+        private readonly LinkedList<List<TemplateFeatureDefinition>> _undoStack = new LinkedList<List<TemplateFeatureDefinition>>();
+        private const int UndoLimit = 20;
+
+        /// <summary>底图是否已经显示；避免每次选中/增删都整图重绘和重置视图。</summary>
+        private bool _baseImageDisplayed;
+
+        private void LogSession(string category, string action, string stage, string details,
+            long? elapsedMs = null, Exception ex = null)
+        {
+            SessionDiagnostics.Log(category, action, stage, details, elapsedMs, ex);
+        }
+
         /// <summary>
-        /// 显示当前示教图并恢复原图坐标范围，作为区域编辑、列表选中和已发布模型轮廓的共同底图。
-        /// 该方法只刷新模型设置窗口，不修改特征配方、临时模型或工程文件。
+        /// <summary>
+        /// 计算保持原图宽高比的 letterbox 显示区域（part）：
+        /// 视口与图片比例不一致时扩展 part 较短的维度并居中，使横向与纵向像素缩放比相等（不拉伸、不压缩），超出原图部分留作背景边距。
+        /// </summary>
+        public static void ComputeAspectFitPart(
+            int imageWidth, int imageHeight, int viewWidth, int viewHeight,
+            out double partTop, out double partLeft, out double partBottom, out double partRight)
+        {
+            if (imageWidth <= 0 || imageHeight <= 0 || viewWidth <= 0 || viewHeight <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(viewWidth), "图像或视口尺寸必须大于 0 才能计算等比显示区域");
+            }
+
+            double viewAspect = (double)viewWidth / viewHeight;
+            double imageAspect = (double)imageWidth / imageHeight;
+            double partWidth, partHeight;
+            if (imageAspect >= viewAspect)
+            {
+                partWidth = imageWidth;
+                partHeight = imageWidth / viewAspect;
+            }
+            else
+            {
+                partHeight = imageHeight;
+                partWidth = imageHeight * viewAspect;
+            }
+
+            partLeft = (imageWidth - partWidth) / 2.0;
+            partTop = (imageHeight - partHeight) / 2.0;
+            partRight = partLeft + partWidth - 1;
+            partBottom = partTop + partHeight - 1;
+        }
+
+        /// <summary>
+        /// 按当前 HALCON 窗口实际像素尺寸设置等比 letterbox part。
+        /// HWindowControlWPF 鼠标事件底层经 HALCON ConvertCoordinatesWindowToImage 换算，天然与该 part 对齐。
+        /// </summary>
+        public static bool SetAspectFitPart(HWindow window, HObject image)
+        {
+            if (window == null || image == null)
+            {
+                return false;
+            }
+
+            HTuple hvWidth = null, hvHeight = null;
+            try
+            {
+                HOperatorSet.GetImageSize(image, out hvWidth, out hvHeight);
+                int imageWidth = hvWidth.I, imageHeight = hvHeight.I;
+                window.GetWindowExtents(out int extRow, out int extCol, out int viewWidth, out int viewHeight);
+                if (viewWidth <= 0 || viewHeight <= 0 || imageWidth <= 0 || imageHeight <= 0)
+                {
+                    return false;
+                }
+
+                ComputeAspectFitPart(imageWidth, imageHeight, viewWidth, viewHeight,
+                    out double partTop, out double partLeft, out double partBottom, out double partRight);
+                window.SetPart(partTop, partLeft, partBottom, partRight);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                hvWidth?.Dispose();
+                hvHeight?.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// 显示当前示教图并按原图宽高比设置等比 part，作为区域编辑、列表选中和已发布模型轮廓的共同底图。
+        /// 仅在打开会话、恢复配方或显式刷新时整图重绘；普通绘制和选中只叠加轮廓。
         /// </summary>
         public void showtest()
         {
-            HTuple hv_width = null, hv_height = null;
-
             try
             {
-                HOperatorSet.GetImageSize(DATA.image, out hv_width, out hv_height);
-                DATA.HWindow.HalconWindow.ClearWindow();
-                DATA.HWindow.HalconWindow.SetPart(0, 0, (int)hv_height - 1, (int)hv_width - 1);
-                DATA.HWindow.HalconWindow.DispObj(DATA.image);
+                if (DATA.image == null || DATA.HWindow?.HalconWindow == null)
+                {
+                    return;
+                }
 
+                DATA.HWindow.HalconWindow.ClearWindow();
+                if (!SetAspectFitPart(DATA.HWindow.HalconWindow, DATA.image))
+                {
+                    HTuple hv_width = null, hv_height = null;
+                    try
+                    {
+                        HOperatorSet.GetImageSize(DATA.image, out hv_width, out hv_height);
+                        DATA.HWindow.HalconWindow.SetPart(0, 0, hv_height.I - 1, hv_width.I - 1);
+                    }
+                    finally
+                    {
+                        hv_width?.Dispose();
+                        hv_height?.Dispose();
+                    }
+                }
+                DATA.HWindow.HalconWindow.DispObj(DATA.image);
+                _baseImageDisplayed = true;
             }
-            catch
-            {; }
-            finally
+            catch (Exception ex)
             {
-                hv_width?.Dispose();
-                hv_height?.Dispose();
+                LogSession("DRAW", "SHOW_BASE_IMAGE", "异常", "示教底图显示失败", null, ex);
             }
+        }
+
+        /// <summary>
+        /// 刷新会话叠加层：仅在底图未显示或被强制要求时整图重绘；
+        /// 其余情况只按项描出已提交区域轮廓与当前草稿，不做全量 Union2。
+        /// </summary>
+        /// <summary>
+        /// 在特征增删、撤销、选择和草稿预览后刷新示教窗口。
+        /// 仅显式重载底图时重设图像坐标范围，避免拖动过程中画布比例跳变。
+        /// </summary>
+        /// <param name="forceImage">true 时清屏、按原图 px 重新显示底图；false 时仅刷新当前叠加区域。</param>
+        public void RefreshRegionDisplay(bool forceImage = false)
+        {
+            if (DATA.HWindow?.HalconWindow == null)
+            {
+                return;
+            }
+
+            if (forceImage || !_baseImageDisplayed)
+            {
+                showtest();
+            }
+
+            showregion();
         }
 
         /// <summary>
@@ -58,6 +188,10 @@ namespace PositionDetect.ViewModel
             string firstError = null;
 
             DATA.SuppressTemplateRecipeChangeTracking = true;
+            CancelCurrentDraw("恢复配方");
+            ClearUndoStack();
+            _sessionVersion++;
+            _baseImageDisplayed = false;
             try
             {
                 ClearTemplateFeatureRegions();
@@ -111,10 +245,14 @@ namespace PositionDetect.ViewModel
         /// </summary>
         public void StartNewTemplateTeaching()
         {
+            CancelCurrentDraw("重新示教");
+            PushUndo(ExportTemplateFeatureDefinitions());
             ClearTemplateFeatureRegions();
             DATA.IsTemplateRecipeDirty = true;
             DATA.ROImode = true;
-            showtest();
+            _sessionVersion++;
+                RefreshRegionDisplay();
+            LogSession("DRAW", "RESET_ALL", "完成", "清空全部特征并进入重新示教");
         }
 
         /// <summary>
@@ -123,6 +261,11 @@ namespace PositionDetect.ViewModel
         /// </summary>
         public void DisposeTemplateFeatureSession()
         {
+            CancelCurrentDraw("关闭会话");
+            DATA.IsBusy = true;
+            _sessionVersion++;
+            ClearUndoStack();
+            int remainingRegions = DATA.Objects.Count;
             DATA.SuppressTemplateRecipeChangeTracking = true;
             try
             {
@@ -132,11 +275,14 @@ namespace PositionDetect.ViewModel
                 DATA.image?.Dispose();
                 DATA.image = null;
                 DATA.HWindow = null;
+                _baseImageDisplayed = false;
+                LogSession("SESSION", "DISPOSE", "完成", $"释放特征数={remainingRegions}, 会话版本={_sessionVersion}");
             }
             finally
             {
                 DATA.SuppressTemplateRecipeChangeTracking = false;
                 DATA.IsTemplateRecipeDirty = false;
+                DATA.IsBusy = false;
             }
         }
 
@@ -255,57 +401,83 @@ namespace PositionDetect.ViewModel
         }
 
         /// <summary>
-        /// 刷新图像上的包含区与排除区可视化。
-        /// 包含区半透明绿色，排除区半透明品红，选中项用红色强调，便于现场确认“挖洞”范围。
+        /// 按项描出包含区（绿）、排除区（品红）、选中项（红）与当前草稿轮廓。
+        /// 不再对全部区域执行 Union2 与半透明填充，避免区域数量增加时线性变慢和遮挡底图。
         /// </summary>
         public void showregion()
         {
-            HObject includeRoi = null;
-            HObject excludeRoi = null;
             try
             {
-                HOperatorSet.GenEmptyObj(out includeRoi);
-                HOperatorSet.GenEmptyObj(out excludeRoi);
-
-                foreach (var item in DATA.Objects)
+                if (DATA.HWindow?.HalconWindow == null)
                 {
+                    return;
+                }
+
+                HWindow window = DATA.HWindow.HalconWindow;
+                HTuple currentPartRow1 = null;
+                HTuple currentPartCol1 = null;
+                HTuple currentPartRow2 = null;
+                HTuple currentPartCol2 = null;
+                bool initialPart;
+                try
+                {
+                    HOperatorSet.GetPart(window, out currentPartRow1, out currentPartCol1,
+                        out currentPartRow2, out currentPartCol2);
+                    initialPart = currentPartRow1.D == 0 && currentPartCol1.D == 0
+                        && currentPartRow2.D <= 1 && currentPartCol2.D <= 1;
+                }
+                finally
+                {
+                    currentPartRow1?.Dispose();
+                    currentPartCol1?.Dispose();
+                    currentPartRow2?.Dispose();
+                    currentPartCol2?.Dispose();
+                }
+                window.ClearWindow();
+                if (DATA.image != null)
+                {
+                    HTuple width = null;
+                    HTuple height = null;
+                    try
+                    {
+                        HOperatorSet.GetImageSize(DATA.image, out width, out height);
+                        if (initialPart && !SetAspectFitPart(window, DATA.image))
+                        {
+                            window.SetPart(0, 0, height.I - 1, width.I - 1);
+                        }
+                        window.DispObj(DATA.image);
+                    }
+                    finally
+                    {
+                        width?.Dispose();
+                        height?.Dispose();
+                    }
+                }
+                window.SetDraw("margin");
+                window.SetLineWidth(2);
+
+                for (int index = 0; index < DATA.Objects.Count; index++)
+                {
+                    var item = DATA.Objects[index];
                     if (item?.Region == null)
                     {
                         continue;
                     }
 
-                    if (item.IsExclude)
-                    {
-                        UnionRegion(ref excludeRoi, item.Region);
-                    }
-                    else
-                    {
-                        UnionRegion(ref includeRoi, item.Region);
-                    }
+                    window.SetColor(index == DATA.selectedindex ? "red" : (item.IsExclude ? "magenta" : "green"));
+                    window.DispObj(item.Region);
                 }
 
-                DATA.HWindow.HalconWindow.SetRgba(0, 255, 0, 90);
-                DATA.HWindow.HalconWindow.DispObj(includeRoi);
-
-                DATA.HWindow.HalconWindow.SetRgba(255, 0, 180, 110);
-                DATA.HWindow.HalconWindow.DispObj(excludeRoi);
-
-                if (DATA.Objects.Count > 0 && DATA.selectedindex >= 0 && DATA.selectedindex < DATA.Objects.Count)
+                if (_draftPreview != null)
                 {
-                    var selected = DATA.Objects[DATA.selectedindex];
-                    if (selected?.Region != null)
-                    {
-                        DATA.HWindow.HalconWindow.SetRgba(255, 0, 0, 120);
-                        DATA.HWindow.HalconWindow.DispObj(selected.Region);
-                    }
+                    window.SetColor("orange");
+                    window.SetLineWidth(2);
+                    window.DispObj(_draftPreview);
                 }
-
             }
-            catch { ; }
-            finally
+            catch (Exception ex)
             {
-                includeRoi?.Dispose();
-                excludeRoi?.Dispose();
+                LogSession("DRAW", "SHOW_REGION", "异常", $"特征数={DATA.Objects.Count}", null, ex);
             }
         }
 
@@ -319,8 +491,7 @@ namespace PositionDetect.ViewModel
         public bool DisplayPublishedModelContours(string modelFilename, out string summary)
         {
             summary = string.Empty;
-            showtest();
-            showregion();
+            RefreshRegionDisplay(true);
 
             if (string.IsNullOrWhiteSpace(modelFilename) || !File.Exists(modelFilename))
             {
@@ -403,152 +574,568 @@ namespace PositionDetect.ViewModel
             }
         }
 
+        /// <summary>兼容旧调用名：进入非阻塞包含矩形绘制状态。</summary>
+        public void drawrectangle() { BeginFeatureDraw(FeatureDrawMode.IncludeRect); }
+
+        /// <summary>兼容旧调用名：进入非阻塞包含圆形绘制状态。</summary>
+        public void drawcircle() { BeginFeatureDraw(FeatureDrawMode.IncludeCircle); }
+
+        /// <summary>兼容旧调用名：进入非阻塞排除矩形绘制状态。</summary>
+        public void drawExcludeRectangle() { BeginFeatureDraw(FeatureDrawMode.ExcludeRect); }
+
         /// <summary>
-        /// 绘制包含矩形并加入特征列表。
+        /// 进入单一绘制状态：连点只认第一次，按钮高亮由 ActiveDrawMode 统一驱动。
+        /// 不再调用 HALCON 模态 DrawRectangle1/DrawCircle，UI 线程不会被原生消息循环阻塞。
         /// </summary>
-        public void drawrectangle()
+        public void BeginFeatureDraw(FeatureDrawMode mode)
         {
-            DATA.CircleMode = Brushes.White;
-            DATA.ExcludeRectangleMode = Brushes.White;
-            DATA.RectangleMmode = Brushes.Orange;
-            double row1, col1, row2, col2;
-            HObject rect = null;
-            DATA.HWindow.HalconWindow.DrawRectangle1(out row1, out col1, out row2, out col2);
-            HOperatorSet.GenRectangle1(out rect, row1, col1, row2, col2);
-            DATA.Objects.Add(new TemplateFeatureItem
+            if (!DATA.CanStartDraw || DATA.image == null)
             {
-                Definition = new TemplateFeatureDefinition
-                {
-                    ShapeType = TemplateFeatureShapeType.Rectangle,
-                    IsExclude = false,
-                    Row1 = row1,
-                    Col1 = col1,
-                    Row2 = row2,
-                    Col2 = col2
-                },
-                Region = rect
-            });
-            DATA.RectangleMmode = Brushes.White;
+                LogSession("DRAW", "DRAW_START", "忽略", $"模式={mode}, ROImode={DATA.ROImode}, IsDrawing={DATA.IsDrawing}, IsBusy={DATA.IsBusy}");
+                return;
+            }
+
+            CancelCurrentDraw("切换绘制目标");
+            DATA.ActiveDrawMode = mode;
+            DATA.RectangleMmode = mode == FeatureDrawMode.IncludeRect ? Brushes.Orange : Brushes.White;
+            DATA.CircleMode = mode == FeatureDrawMode.IncludeCircle ? Brushes.OrangeRed : Brushes.White;
+            DATA.ExcludeRectangleMode = mode == FeatureDrawMode.ExcludeRect ? Brushes.MediumVioletRed : Brushes.White;
+            LogSession("DRAW", "DRAW_START", "开始", $"模式={mode}, 已有特征={DATA.Objects.Count}");
         }
 
         /// <summary>
-        /// 绘制包含圆形并加入特征列表。
+        /// 取消当前手势：释放草稿轮廓、复位按钮高亮并恢复已提交区域显示，不触碰正式配方。
         /// </summary>
-        public void drawcircle()
+        public void CancelCurrentDraw(string reason)
         {
+            var mode = DATA.ActiveDrawMode;
+            DisposeDraftPreview();
+            DATA.ActiveDrawMode = FeatureDrawMode.None;
             DATA.RectangleMmode = Brushes.White;
-            DATA.ExcludeRectangleMode = Brushes.White;
-            DATA.CircleMode = Brushes.OrangeRed;
-            double row, col, radius;
-            HObject cir = null;
-            DATA.HWindow.HalconWindow.DrawCircle(out row, out col, out radius);
-            HOperatorSet.GenCircle(out cir, row, col, radius);
-            DATA.Objects.Add(new TemplateFeatureItem
-            {
-                Definition = new TemplateFeatureDefinition
-                {
-                    ShapeType = TemplateFeatureShapeType.Circle,
-                    IsExclude = false,
-                    CenterRow = row,
-                    CenterCol = col,
-                    Radius = radius
-                },
-                Region = cir
-            });
             DATA.CircleMode = Brushes.White;
+            DATA.ExcludeRectangleMode = Brushes.White;
+            if (mode != FeatureDrawMode.None)
+            {
+                RefreshRegionDisplay();
+                LogSession("DRAW", "DRAW_CANCEL", "取消", $"模式={mode}, 原因={reason}");
+            }
+        }
+
+        private void DisposeDraftPreview()
+        {
+            try
+            {
+                _draftPreview?.Dispose();
+            }
+            catch (Exception ex)
+            {
+                LogSession("DRAW", "DRAFT_DISPOSE", "异常", "释放草稿轮廓失败", null, ex);
+            }
+            finally
+            {
+                _draftPreview = null;
+            }
+        }
+
+        private DateTime _lastDraftMoveUtc;
+
+        /// <summary>
+        /// 左键按下：记录起点并初始化轻量草稿轮廓。
+        /// </summary>
+        public void BeginDraftPreview(double row, double col, out string errorMessage)
+        {
+            errorMessage = string.Empty;
+            if (DATA.ActiveDrawMode == FeatureDrawMode.None || DATA.IsBusy)
+            {
+                return;
+            }
+
+            if (!TryGetImageSize(out int imageWidth, out int imageHeight)
+                || !AreFinite(row, col)
+                || row < 0 || col < 0 || row > imageHeight || col > imageWidth)
+            {
+                errorMessage = "起点超出图像范围，已保留原区域";
+                return;
+            }
+
+            DisposeDraftPreview();
+            try
+            {
+                HOperatorSet.GenEmptyObj(out _draftPreview);
+            }
+            catch (Exception ex)
+            {
+                LogSession("DRAW", "DRAFT_CREATE", "异常", "创建草稿轮廓失败", null, ex);
+            }
         }
 
         /// <summary>
-        /// 绘制排除矩形：建模时从包含区减去该区域，用于屏蔽反光、字符、阴影等干扰边缘。
-        /// 排除区可选；至少需要一个包含区才能预览。
+        /// 拖动中只更新一个轻量候选轮廓，不做 Union、建模或逐点日志；显示刷新做 50ms 节流。
         /// </summary>
-        public void drawExcludeRectangle()
+        public void UpdateDraftPreview(double startRow, double startCol, double row, double col)
         {
-            DATA.CircleMode = Brushes.White;
-            DATA.RectangleMmode = Brushes.White;
-            DATA.ExcludeRectangleMode = Brushes.MediumVioletRed;
-            double row1, col1, row2, col2;
-            HObject rect = null;
-            DATA.HWindow.HalconWindow.DrawRectangle1(out row1, out col1, out row2, out col2);
-            HOperatorSet.GenRectangle1(out rect, row1, col1, row2, col2);
-            DATA.Objects.Add(new TemplateFeatureItem
+            if (DATA.ActiveDrawMode == FeatureDrawMode.None || DATA.IsBusy || !TryGetImageSize(out int imageWidth, out int imageHeight))
             {
-                Definition = new TemplateFeatureDefinition
+                return;
+            }
+
+            if (!AreFinite(startRow, startCol, row, col))
+            {
+                return;
+            }
+
+            DateTime nowUtc = DateTime.UtcNow;
+            if ((nowUtc - _lastDraftMoveUtc).TotalMilliseconds < 50)
+            {
+                return;
+            }
+            _lastDraftMoveUtc = nowUtc;
+
+            double safeRow = Math.Max(0, Math.Min(imageHeight, row));
+            double safeCol = Math.Max(0, Math.Min(imageWidth, col));
+            DisposeDraftPreview();
+            try
+            {
+                HOperatorSet.GenEmptyObj(out _draftPreview);
+                if (DATA.ActiveDrawMode == FeatureDrawMode.IncludeCircle)
                 {
-                    ShapeType = TemplateFeatureShapeType.Rectangle,
-                    IsExclude = true,
-                    Row1 = row1,
-                    Col1 = col1,
-                    Row2 = row2,
-                    Col2 = col2
-                },
-                Region = rect
-            });
-            DATA.ExcludeRectangleMode = Brushes.White;
+                    double radius = Math.Sqrt(Math.Pow(safeRow - startRow, 2) + Math.Pow(safeCol - startCol, 2));
+                    if (radius >= 1)
+                    {
+                        HObject circle;
+                        HOperatorSet.GenCircle(out circle, startRow, startCol, radius);
+                        _draftPreview = circle;
+                    }
+                }
+                else
+                {
+                    HObject rect;
+                    HOperatorSet.GenRectangle1(out rect,
+                        Math.Min(startRow, safeRow), Math.Min(startCol, safeCol),
+                        Math.Max(startRow, safeRow), Math.Max(startCol, safeCol));
+                    _draftPreview = rect;
+                }
+
+                RefreshRegionDisplay();
+            }
+            catch (Exception ex)
+            {
+                LogSession("DRAW", "DRAFT_UPDATE", "异常", "更新草稿轮廓失败", null, ex);
+            }
         }
 
         /// <summary>
-        /// 按包含区减排除区生成临时形状模型，并使用生产 PositionROI 与固定 HALCON 搜索参数验证一次。
-        /// 建模角域使用全周覆盖在线能力；预览、设基准与在线共用搜索区域、角域和候选分，预览达到合格分后才允许保存发布。
+        /// 左键松开：校验几何有效性并生成 Region 加入会话列表；非法几何拒绝并保留旧值。
+        /// 返回空字符串表示提交成功，否则返回给操作员的可读原因。
         /// </summary>
-        /// <returns>预览成功且达到合格门禁返回 true；无包含区、域为空、无候选、分值不足或 HALCON 失败返回 false。</returns>
-        public bool showdetect()
+        public string CommitFeatureDraw(double startRow, double startCol, double endRow, double endCol, long elapsedMs = 0)
         {
-            if (!DATA.HasTemplateFeatures)
+            var mode = DATA.ActiveDrawMode;
+            if (mode == FeatureDrawMode.None)
             {
-                DATA.LastPreviewSummary = "请先画至少一个包含区特征";
-                MessageBoxX.Show("请先画矩形或圆形包含特征，并在图像窗口点鼠标右键完成当前特征。需要屏蔽干扰时可再画排除矩形。", "提示", MessageBoxButton.OK, MessageBoxIcon.Warning);
+                return string.Empty;
+            }
+
+            HObject region = null;
+            TemplateFeatureDefinition definition = null;
+            try
+            {
+                if (DATA.IsBusy || !TryGetImageSize(out int imageWidth, out int imageHeight)
+                    || !AreFinite(startRow, startCol, endRow, endCol)
+                    || startRow < 0 || startCol < 0 || endRow < 0 || endCol < 0
+                    || startRow > imageHeight || startCol > imageWidth || endRow > imageHeight || endCol > imageWidth)
+                {
+                    CancelCurrentDraw("越界或非有限坐标");
+                    LogSession("DRAW", "DRAW_REJECT", "越界", $"模式={mode}, 起点=({startRow},{startCol}), 终点=({endRow},{endCol})", elapsedMs);
+                    return "区域超出图像范围或坐标无效，已保留原区域";
+                }
+
+                if (mode == FeatureDrawMode.IncludeCircle)
+                {
+                    double radius = Math.Sqrt(Math.Pow(endRow - startRow, 2) + Math.Pow(endCol - startCol, 2));
+                    if (radius < 5 || startRow - radius < 0 || startCol - radius < 0
+                        || startRow + radius > imageHeight || startCol + radius > imageWidth)
+                    {
+                        CancelCurrentDraw("圆过小或越界");
+                        LogSession("DRAW", "DRAW_REJECT", "过小或越界", $"模式={mode}, 半径={radius:F1}", elapsedMs);
+                        return "圆形太小（半径至少 5 像素）或超出图像范围，已保留原区域";
+                    }
+
+                    definition = new TemplateFeatureDefinition
+                    {
+                        ShapeType = TemplateFeatureShapeType.Circle,
+                        IsExclude = false,
+                        CenterRow = startRow,
+                        CenterCol = startCol,
+                        Radius = radius
+                    };
+                    HOperatorSet.GenCircle(out region, startRow, startCol, radius);
+                }
+                else
+                {
+                    double row1 = Math.Min(startRow, endRow);
+                    double row2 = Math.Max(startRow, endRow);
+                    double col1 = Math.Min(startCol, endCol);
+                    double col2 = Math.Max(startCol, endCol);
+                    if (row2 - row1 < 5 || col2 - col1 < 5)
+                    {
+                        CancelCurrentDraw("矩形过小");
+                        LogSession("DRAW", "DRAW_REJECT", "过小", $"模式={mode}, 宽={col2 - col1:F1}, 高={row2 - row1:F1}", elapsedMs);
+                        return "区域太小（宽和高至少 5 像素），已保留原区域";
+                    }
+
+                    definition = new TemplateFeatureDefinition
+                    {
+                        ShapeType = TemplateFeatureShapeType.Rectangle,
+                        IsExclude = mode == FeatureDrawMode.ExcludeRect,
+                        Row1 = row1,
+                        Col1 = col1,
+                        Row2 = row2,
+                        Col2 = col2
+                    };
+                    HOperatorSet.GenRectangle1(out region, row1, col1, row2, col2);
+                }
+
+                PushUndo(ExportTemplateFeatureDefinitions());
+                DATA.Objects.Add(new TemplateFeatureItem
+                {
+                    Definition = definition,
+                    Region = region
+                });
+                region = null;
+                CancelCurrentDraw("绘制完成");
+                RefreshRegionDisplay();
+                LogSession("DRAW", "DRAW_COMPLETE", "完成", $"模式={mode}, 特征数={DATA.Objects.Count}", elapsedMs);
+                return string.Empty;
+            }
+            catch (Exception ex)
+            {
+                CancelCurrentDraw("异常");
+                LogSession("DRAW", "DRAW_COMPLETE", "异常", $"模式={mode}", elapsedMs, ex);
+                return $"特征创建失败：{ex.Message}";
+            }
+            finally
+            {
+                region?.Dispose();
+            }
+        }
+
+        private bool TryGetImageSize(out int width, out int height)
+        {
+            width = 0;
+            height = 0;
+            HTuple w = null, h = null;
+            try
+            {
+                if (DATA.image == null)
+                {
+                    return false;
+                }
+
+                HOperatorSet.GetImageSize(DATA.image, out w, out h);
+                width = w.I;
+                height = h.I;
+                return width > 0 && height > 0;
+            }
+            catch (Exception ex)
+            {
+                LogSession("DRAW", "IMAGE_SIZE", "异常", "读取示教图尺寸失败", null, ex);
+                return false;
+            }
+            finally
+            {
+                w?.Dispose();
+                h?.Dispose();
+            }
+        }
+
+        private void PushUndo(List<TemplateFeatureDefinition> definitions)
+        {
+            if (definitions == null)
+            {
+                return;
+            }
+
+            _undoStack.AddFirst(definitions.Select(definition => definition.Clone()).ToList());
+            while (_undoStack.Count > UndoLimit)
+            {
+                _undoStack.RemoveLast();
+            }
+            DATA.CanUndo = _undoStack.Count > 0;
+        }
+
+        private void ClearUndoStack()
+        {
+            _undoStack.Clear();
+            DATA.CanUndo = false;
+        }
+
+        /// <summary>
+        /// 会话内撤销：恢复上一次被删除/替换的纯几何定义，已发布模型与文件不变。
+        /// </summary>
+        public bool Undo()
+        {
+            if (DATA.IsDrawing || DATA.IsBusy || _undoStack.Count == 0 || DATA.image == null)
+            {
                 return false;
             }
 
-            DATA.modelID = null;
-            DATA.LastPreviewSummary = string.Empty;
-            HTuple hv_width = null, hv_height = null;
-            HObject ReduceImage = null;
-            HObject domain = null;
+            List<TemplateFeatureDefinition> definitions = _undoStack.First.Value;
+            _undoStack.RemoveFirst();
+            var restoredItems = new List<TemplateFeatureItem>();
+            foreach (TemplateFeatureDefinition definition in definitions)
+            {
+                if (!TryCreateTemplateFeatureItem(definition, out TemplateFeatureItem item, out string error))
+                {
+                    foreach (TemplateFeatureItem restoredItem in restoredItems)
+                    {
+                        restoredItem.Region?.Dispose();
+                    }
+                    _undoStack.AddFirst(definitions);
+                    DATA.CanUndo = _undoStack.Count > 0;
+                    LogSession("DRAW", "UNDO", "失败", error);
+                    return false;
+                }
+                restoredItems.Add(item);
+            }
 
-            HObject ho_ModelContours = null;
-            HObject ho_ContoursAffinTrans = null;
-
-            HTuple hv_Row = null, hv_Column = null, hv_Angle = null, hv_Score = null;
-            HTuple hv_HomMat2D = null;
-
-            Stopwatch stopwatch = Stopwatch.StartNew();
-            HTuple modelID = null;
+            DATA.SuppressTemplateRecipeChangeTracking = true;
             try
             {
-                DATA.HWindow.HalconWindow.ClearWindow();
-                HOperatorSet.GetImageSize(DATA.image, out hv_width, out hv_height);
-
-                if (!TryBuildTemplateDomain(out domain, out string domainError))
+                ClearTemplateFeatureRegions();
+                foreach (TemplateFeatureItem item in restoredItems)
                 {
-                    DATA.LastPreviewSummary = domainError;
-                    MessageBoxX.Show(domainError, "提示", MessageBoxButton.OK, MessageBoxIcon.Warning);
-                    return false;
+                    DATA.Objects.Add(item);
+                }
+            }
+            finally
+            {
+                DATA.SuppressTemplateRecipeChangeTracking = false;
+            }
+            DATA.modelID = null;
+            DATA.CanPublishReferenceOnly = false;
+            DATA.IsTemplateRecipeDirty = true;
+            DATA.CanUndo = _undoStack.Count > 0;
+            RefreshRegionDisplay(true);
+            LogSession("DRAW", "UNDO", "完成", $"恢复特征数={definitions.Count}");
+            return true;
+        }
+
+        /// <summary>
+        /// <summary>
+        /// 预览建模：先做忙碌门禁与参数校验，再把纯 HALCON 域计算、CreateShapeModel 与 FindShapeModel 放到后台线程。
+        /// 后台只访问独立图像拷贝和几何定义，绝不触碰 HWindow；结果回到 UI 线程按会话版本校验后显示，
+        /// 关闭窗口、切换配方或期间发生增删时过期结果直接丢弃并释放临时句柄。
+        /// </summary>
+        public void showdetect(Action<bool> onCompleted = null)
+        {
+            if (DATA.IsDrawing || DATA.IsBusy)
+            {
+                LogSession("PREVIEW", "PREVIEW_START", "忽略重复点击", $"IsDrawing={DATA.IsDrawing}, IsBusy={DATA.IsBusy}");
+                onCompleted?.Invoke(false);
+                return;
+            }
+
+            if (!DATA.HasTemplateFeatures)
+            {
+                DATA.LastPreviewSummary = "请先画至少一个包含区特征";
+                MessageBoxX.Show("请先画矩形或圆形包含特征（左键拖动、松开完成，Esc 取消）。需要屏蔽干扰时可再画排除矩形。", "提示", MessageBoxButton.OK, MessageBoxIcon.Warning);
+                onCompleted?.Invoke(false);
+                return;
+            }
+
+            if (double.IsNaN(DATA.PreviewMinScore) || double.IsInfinity(DATA.PreviewMinScore) ||
+                DATA.PreviewMinScore < 0.1 || DATA.PreviewMinScore > 1.0 ||
+                double.IsNaN(DATA.PreviewCandidateMinScore) || double.IsInfinity(DATA.PreviewCandidateMinScore) ||
+                DATA.PreviewCandidateMinScore < 0.1 || DATA.PreviewCandidateMinScore > DATA.PreviewMinScore)
+            {
+                DATA.LastPreviewSummary = "预览分值参数无效，请返回工具设置检查候选分和合格分";
+                MessageBoxX.Show(DATA.LastPreviewSummary, "提示", MessageBoxButton.OK, MessageBoxIcon.Warning);
+                onCompleted?.Invoke(false);
+                return;
+            }
+
+            int sessionVersion = _sessionVersion;
+            DATA.IsBusy = true;
+            DATA.modelID = null;
+            DATA.LastPreviewSummary = "正在生成模型并搜索，请稍候…";
+            var stopwatch = Stopwatch.StartNew();
+            LogSession("PREVIEW", "PREVIEW_START", "开始", $"特征数={DATA.Objects.Count}, 会话版本={sessionVersion}");
+
+            HObject imageCopy = null;
+            List<TemplateFeatureDefinition> definitions = ExportTemplateFeatureDefinitions();
+            double minScore = DATA.PreviewMinScore;
+            double candidateScore = DATA.PreviewCandidateMinScore;
+            double allowAngleDelta = DATA.PreviewAllowAngleDelta;
+            int roiRow1 = DATA.PreviewRoiRow1, roiCol1 = DATA.PreviewRoiCol1;
+            int roiRow2 = DATA.PreviewRoiRow2, roiCol2 = DATA.PreviewRoiCol2;
+            try
+            {
+                if (DATA.image == null)
+                {
+                    throw new InvalidOperationException("示教图为空");
+                }
+                HOperatorSet.CopyImage(DATA.image, out imageCopy);
+            }
+            catch (Exception ex)
+            {
+                DATA.IsBusy = false;
+                DATA.LastPreviewSummary = $"预览准备失败：{ex.Message}";
+                LogSession("PREVIEW", "PREVIEW_END", "异常", "复制示教图失败", stopwatch.ElapsedMilliseconds, ex);
+                onCompleted?.Invoke(false);
+                return;
+            }
+
+            TaskScheduler uiScheduler;
+            try
+            {
+                uiScheduler = TaskScheduler.FromCurrentSynchronizationContext();
+            }
+            catch
+            {
+                imageCopy?.Dispose();
+                DATA.IsBusy = false;
+                DATA.LastPreviewSummary = "预览只能在界面线程发起";
+                onCompleted?.Invoke(false);
+                return;
+            }
+
+            Task.Run(() => ComputePreview(imageCopy, definitions, minScore, candidateScore,
+                    allowAngleDelta, roiRow1, roiCol1, roiRow2, roiCol2))
+                .ContinueWith(task =>
+                {
+                    PreviewComputation result = null;
+                    bool success = false;
+                    try
+                    {
+                        if (task.IsFaulted)
+                        {
+                            throw task.Exception?.InnerException ?? new InvalidOperationException("预览后台计算异常");
+                        }
+                        result = task.Result;
+                        if (sessionVersion != _sessionVersion || DATA.image == null || DATA.HWindow?.HalconWindow == null)
+                        {
+                            LogSession("PREVIEW", "PREVIEW_DISCARD", "过期结果丢弃", $"会话版本={sessionVersion}, 当前版本={_sessionVersion}");
+                            return;
+                        }
+
+                        if (!string.IsNullOrEmpty(result.ErrorMessage))
+                        {
+                            DATA.LastPreviewSummary = result.ErrorMessage;
+                            MessageBoxX.Show(result.ErrorMessage, "提示", MessageBoxButton.OK, MessageBoxIcon.Warning);
+                            return;
+                        }
+
+                        long computeMs = stopwatch.ElapsedMilliseconds;
+                        HWindow window = DATA.HWindow.HalconWindow;
+                        // 先重画底图与已提交特征框（内部会 ClearWindow），最后叠加青色域描边和红色模型边缘，避免轮廓被擦除。
+                        RefreshRegionDisplay(true);
+                        if (result.TransformedContours != null)
+                        {
+                            window.SetDraw("margin");
+                            window.SetLineWidth(2);
+                            if (result.Domain != null)
+                            {
+                                window.SetColor("cyan");
+                                window.DispObj(result.Domain);
+                            }
+                            window.SetColor("red");
+                            window.DispObj(result.TransformedContours);
+                            window.SetColor("green");
+                        }
+
+                        DATA.PreviewRefRow = result.RefRow;
+                        DATA.PreviewRefCol = result.RefCol;
+                        DATA.PreviewRefAngleDeg = result.RefAngleDeg;
+                        DATA.PreviewRefScore = result.Score;
+                        DATA.LastPreviewSummary = result.Summary;
+                        if (result.Success)
+                        {
+                            // 成功时才把临时模型句柄交给会话，失败路径由 ComputePreview 自行释放。
+                            DATA.modelID = result.ModelId;
+                            result.ModelId = null;
+                            success = true;
+                        }
+                        else
+                        {
+                            DATA.modelID = null;
+                        }
+                        LogSession("PREVIEW", "PREVIEW_END", success ? "完成" : "未通过",
+                            $"分值={result.Score:F3}, 候选={result.MatchCount}, 特征数={DATA.Objects.Count}", computeMs);
+                    }
+                    catch (Exception ex)
+                    {
+                        DATA.LastPreviewSummary = $"预览生成失败：{ex.Message}";
+                        LogSession("PREVIEW", "PREVIEW_END", "异常", "预览结果显示失败", stopwatch.ElapsedMilliseconds, ex);
+                    }
+                    finally
+                    {
+                        result?.Dispose();
+                        // 旧会话的过期回调不得清除新会话的忙碌状态或触发旧窗口回调。
+                        if (sessionVersion == _sessionVersion && DATA.image != null)
+                        {
+                            DATA.IsBusy = false;
+                            onCompleted?.Invoke(success);
+                        }
+                    }
+                }, uiScheduler);
+        }
+
+        /// <summary>后台预览计算产物，所有临时 HObject/HTuple 由 UI 线程在接收后统一释放。</summary>
+        private sealed class PreviewComputation : IDisposable
+        {
+            public bool Success;
+            public double Score;
+            public int MatchCount;
+            public string Summary;
+            public string ErrorMessage;
+            public HTuple ModelId;
+            public HObject Domain;
+            public HObject TransformedContours;
+            public double RefRow;
+            public double RefCol;
+            public double RefAngleDeg;
+
+            public void Dispose()
+            {
+                ModelId?.Dispose();
+                Domain?.Dispose();
+                TransformedContours?.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// 纯 HALCON 后台计算：只用快照图像与几何定义，不访问 HWindow、DATA 或任何界面控件。
+        /// 失败路径在本方法内释放临时模型与区域，避免跨线程泄漏原生句柄。
+        /// </summary>
+        private static PreviewComputation ComputePreview(
+            HObject imageCopy,
+            List<TemplateFeatureDefinition> definitions,
+            double minScore,
+            double candidateScore,
+            double allowAngleDelta,
+            int roiRow1, int roiCol1, int roiRow2, int roiCol2)
+        {
+            var result = new PreviewComputation();
+            HTuple hv_width = null, hv_height = null;
+            HObject domain = null, reduceImage = null, contours = null, transformed = null;
+            HTuple rows = null, columns = null, angles = null, scores = null, homMat2D = null;
+            HTuple modelId = null;
+            try
+            {
+                HOperatorSet.GetImageSize(imageCopy, out hv_width, out hv_height);
+                if (!TryBuildDomainFromDefinitions(definitions, out domain, out string domainError))
+                {
+                    result.ErrorMessage = domainError;
+                    return result;
                 }
 
-                double previewMinScore = DATA.PreviewMinScore;
-                double previewCandidate = DATA.PreviewCandidateMinScore;
-                if (double.IsNaN(previewMinScore) || double.IsInfinity(previewMinScore) ||
-                    previewMinScore < 0.1 || previewMinScore > 1.0 ||
-                    double.IsNaN(previewCandidate) || double.IsInfinity(previewCandidate) ||
-                    previewCandidate < 0.1 || previewCandidate > previewMinScore)
-                {
-                    DATA.LastPreviewSummary = "预览分值参数无效，请返回工具设置检查候选分和合格分";
-                    MessageBoxX.Show(DATA.LastPreviewSummary, "提示", MessageBoxButton.OK, MessageBoxIcon.Warning);
-                    return false;
-                }
-
-                ShapeMatch.GetFindShapeModelAngles(DATA.PreviewAllowAngleDelta, out double angleStartDeg, out double angleExtentDeg);
-
-                HOperatorSet.ReduceDomain(DATA.image, domain, out ReduceImage);
-                DATA.HWindow.HalconWindow.SetPart(0, 0, (int)hv_height - 1, (int)hv_width - 1);
-                DATA.HWindow.HalconWindow.DispObj(ReduceImage);
-                // 临时模型覆盖全周角域，已发布模型可直接服务工程允许的任意角度偏差。
+                ShapeMatch.GetFindShapeModelAngles(allowAngleDelta, out double angleStartDeg, out double angleExtentDeg);
+                HOperatorSet.ReduceDomain(imageCopy, domain, out reduceImage);
                 using (HDevDisposeHelper dh = new HDevDisposeHelper())
                 {
                     HOperatorSet.CreateShapeModel(
-                        ReduceImage,
+                        reduceImage,
                         "auto",
                         (new HTuple(-180)).TupleRad(),
                         (new HTuple(360)).TupleRad(),
@@ -557,98 +1144,76 @@ namespace PositionDetect.ViewModel
                         "use_polarity",
                         "auto",
                         "auto",
-                        out modelID);
+                        out modelId);
                 }
+
                 if (!ShapeMatch.TryFindShapeModelInRoi(
-                    DATA.image,
-                    modelID,
-                    1,
-                    DATA.PreviewRoiRow1,
-                    DATA.PreviewRoiCol1,
-                    DATA.PreviewRoiRow2,
-                    DATA.PreviewRoiCol2,
-                    angleStartDeg,
-                    angleExtentDeg,
-                    previewCandidate,
-                    out hv_Row,
-                    out hv_Column,
-                    out hv_Angle,
-                    out hv_Score,
-                    out string searchError))
+                    imageCopy, modelId, 1, roiRow1, roiCol1, roiRow2, roiCol2,
+                    angleStartDeg, angleExtentDeg, candidateScore,
+                    out rows, out columns, out angles, out scores, out string searchError))
                 {
-                    DATA.LastPreviewSummary = $"预览搜索失败：{searchError}";
-                    ClearLocalShapeModel(ref modelID);
-                    DATA.HWindow.HalconWindow.SetDraw("margin");
-                    DrawDomainOutlines(domain);
-                    MessageBoxX.Show(DATA.LastPreviewSummary, "提示", MessageBoxButton.OK, MessageBoxIcon.Warning);
-                    return false;
+                    result.ErrorMessage = $"预览搜索失败：{searchError}";
+                    return result;
                 }
 
-                HOperatorSet.GetShapeModelContours(out ho_ModelContours, modelID, 1);
-
-                DATA.HWindow.HalconWindow.SetLineWidth(2);
-                DATA.HWindow.HalconWindow.DispObj(DATA.image);
-
-                int matchCount = hv_Row != null && hv_Row.Length > 0 ? hv_Row.Length : 0;
+                int matchCount = rows != null && rows.Length > 0 ? rows.Length : 0;
+                result.MatchCount = matchCount;
                 if (matchCount == 0)
                 {
-                    DATA.LastPreviewSummary = $"示教图未找到候选（角域{angleStartDeg:F1}°起宽度{angleExtentDeg:F1}°，候选下限{previewCandidate:F2}），耗时={stopwatch.ElapsedMilliseconds}ms；模型未开放保存";
-                    ClearLocalShapeModel(ref modelID);
-                    DATA.HWindow.HalconWindow.SetDraw("margin");
-                    DrawDomainOutlines(domain);
-                    MessageBoxX.Show(DATA.LastPreviewSummary, "提示", MessageBoxButton.OK, MessageBoxIcon.Warning);
-                    return false;
+                    result.Summary = $"示教图未找到候选（角域{angleStartDeg:F1}°起宽度{angleExtentDeg:F1}°，候选下限{candidateScore:F2}）；模型未开放保存";
+                    return result;
                 }
 
-                double score = hv_Score[0].D;
-                double angleDeg = hv_Angle[0].D * 180.0 / Math.PI;
-                HOperatorSet.VectorAngleToRigid(0, 0, 0, hv_Row, hv_Column, hv_Angle, out hv_HomMat2D);
-                HOperatorSet.AffineTransContourXld(ho_ModelContours, out ho_ContoursAffinTrans,
-                    hv_HomMat2D);
-                DATA.HWindow.HalconWindow.SetColor("red");
-                DATA.HWindow.HalconWindow.DispObj(ho_ContoursAffinTrans);
-                DATA.HWindow.HalconWindow.SetDraw("margin");
-                DATA.HWindow.HalconWindow.SetColor("green");
-                DrawDomainOutlines(domain);
+                double score = scores[0].D;
+                double angleDeg = angles[0].D * 180.0 / Math.PI;
+                result.Score = score;
+                result.RefRow = rows[0].D;
+                result.RefCol = columns[0].D;
+                result.RefAngleDeg = angleDeg;
+                HOperatorSet.GetShapeModelContours(out contours, modelId, 1);
+                HOperatorSet.VectorAngleToRigid(0, 0, 0, rows, columns, angles, out homMat2D);
+                HOperatorSet.AffineTransContourXld(contours, out transformed, homMat2D);
+                result.Domain = domain;
+                domain = null;
+                result.TransformedContours = transformed;
+                transformed = null;
 
-                if (score < previewMinScore)
+                if (score < minScore)
                 {
-                    DATA.LastPreviewSummary = $"预览分值低于合格下限({score:F3} < {previewMinScore:F3})，角度={angleDeg:F2}°，耗时={stopwatch.ElapsedMilliseconds}ms；模型未开放保存";
-                    ClearLocalShapeModel(ref modelID);
-                    MessageBoxX.Show(DATA.LastPreviewSummary, "提示", MessageBoxButton.OK, MessageBoxIcon.Warning);
-                    return false;
+                    result.Summary = $"预览分值低于合格下限({score:F3} < {minScore:F3})，角度={angleDeg:F2}°；模型未开放保存";
+                    return result;
                 }
 
-                DATA.LastPreviewSummary = $"预览成功：分值={score:F3}，角度={angleDeg:F2}°，耗时={stopwatch.ElapsedMilliseconds}ms（红=模型边缘）";
-                DATA.modelID = modelID;
-                modelID = null;
-                return true;
+                result.Success = true;
+                result.ModelId = modelId;
+                modelId = null;
+                result.Summary = $"预览成功：分值={score:F3}，角度={angleDeg:F2}°（红=模型边缘）";
+                return result;
             }
             catch (Exception ex)
             {
-                ClearLocalShapeModel(ref modelID);
-                DATA.modelID = null;
-                DATA.LastPreviewSummary = $"预览生成失败：{ex.Message}";
-                return false;
+                result.ErrorMessage = $"预览生成失败：{ex.Message}";
+                return result;
             }
             finally
             {
-                hv_Row?.Dispose();
-                hv_Column?.Dispose();
-                hv_Angle?.Dispose();
-                hv_Score?.Dispose();
-                hv_HomMat2D?.Dispose();
+                rows?.Dispose();
+                columns?.Dispose();
+                angles?.Dispose();
+                scores?.Dispose();
+                homMat2D?.Dispose();
                 hv_width?.Dispose();
                 hv_height?.Dispose();
                 domain?.Dispose();
-                ReduceImage?.Dispose();
-                ho_ModelContours?.Dispose();
-                ho_ContoursAffinTrans?.Dispose();
-                ClearLocalShapeModel(ref modelID);
+                reduceImage?.Dispose();
+                contours?.Dispose();
+                transformed?.Dispose();
+                ClearLocalShapeModel(ref modelId);
+                imageCopy?.Dispose();
             }
         }
 
-        /// <summary>
+
         /// 释放尚未挂到 DATA.modelID 的临时形状模型，避免预览失败路径泄漏句柄。
         /// </summary>
         /// <param name="shapeModelId">待释放的临时模型句柄；释放后置空。</param>
@@ -685,6 +1250,19 @@ namespace PositionDetect.ViewModel
         /// <returns>域有效返回 true。</returns>
         private bool TryBuildTemplateDomain(out HObject domain, out string errorMessage)
         {
+            return TryBuildDomainFromDefinitions(ExportTemplateFeatureDefinitions(), out domain, out errorMessage);
+        }
+
+        /// <summary>
+        /// 根据纯几何定义生成包含区减排除区的模板域并校验有效面积。
+        /// 后台预览与发布校验共用，不触碰 HWindow 与会话 Region 集合。
+        /// 排除区把有效域扣空、缺少包含区或面积为 0 时返回明确原因，阻止发布。
+        /// </summary>
+        public static bool TryBuildDomainFromDefinitions(
+            IEnumerable<TemplateFeatureDefinition> definitions,
+            out HObject domain,
+            out string errorMessage)
+        {
             domain = null;
             errorMessage = string.Empty;
 
@@ -697,22 +1275,54 @@ namespace PositionDetect.ViewModel
 
                 bool hasInclude = false;
                 bool hasExclude = false;
-                foreach (var item in DATA.Objects)
+                foreach (var definition in definitions ?? Enumerable.Empty<TemplateFeatureDefinition>())
                 {
-                    if (item?.Region == null)
+                    if (definition == null)
                     {
                         continue;
                     }
 
-                    if (item.IsExclude)
+                    HObject region = null;
+                    if (definition.ShapeType == TemplateFeatureShapeType.Rectangle)
                     {
-                        UnionRegion(ref excludeRoi, item.Region);
-                        hasExclude = true;
+                        if (!AreFinite(definition.Row1, definition.Col1, definition.Row2, definition.Col2)
+                            || Math.Abs(definition.Row2 - definition.Row1) < 5
+                            || Math.Abs(definition.Col2 - definition.Col1) < 5)
+                        {
+                            continue;
+                        }
+                        HOperatorSet.GenRectangle1(out region, definition.Row1, definition.Col1, definition.Row2, definition.Col2);
+                    }
+                    else if (definition.ShapeType == TemplateFeatureShapeType.Circle)
+                    {
+                        if (!AreFinite(definition.CenterRow, definition.CenterCol, definition.Radius)
+                            || definition.Radius < 5)
+                        {
+                            continue;
+                        }
+                        HOperatorSet.GenCircle(out region, definition.CenterRow, definition.CenterCol, definition.Radius);
                     }
                     else
                     {
-                        UnionRegion(ref includeRoi, item.Region);
-                        hasInclude = true;
+                        continue;
+                    }
+
+                    try
+                    {
+                        if (definition.IsExclude)
+                        {
+                            UnionRegion(ref excludeRoi, region);
+                            hasExclude = true;
+                        }
+                        else
+                        {
+                            UnionRegion(ref includeRoi, region);
+                            hasInclude = true;
+                        }
+                    }
+                    finally
+                    {
+                        region?.Dispose();
                     }
                 }
 
@@ -818,8 +1428,9 @@ namespace PositionDetect.ViewModel
                     DATA.HWindow.HalconWindow.DispObj(domain);
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                LogSession("DRAW", "DOMAIN_OUTLINE", "异常", "绘制模板域边界失败", null, ex);
             }
         }
 
@@ -829,6 +1440,11 @@ namespace PositionDetect.ViewModel
         /// </summary>
         public void deletelistitem()
         {
+            if (DATA.IsDrawing || DATA.IsBusy)
+            {
+                return;
+            }
+
             if (DATA.selectedindex < 0 || DATA.selectedindex >= DATA.Objects.Count)
             {
                 MessageBoxX.Show("请先选择需要删除的模板特征", "提示", MessageBoxButton.OK, MessageBoxIcon.Warning);
@@ -837,17 +1453,26 @@ namespace PositionDetect.ViewModel
 
             var selected = DATA.Objects[DATA.selectedindex];
             string tip = selected != null && selected.IsExclude
-                ? "是否确定删除选中的排除矩形？"
-                : "是否确定删除选中的包含特征？";
+                ? "是否确定删除选中的排除矩形？删除后可在本会话内撤销。"
+                : "是否确定删除选中的包含特征？删除后可在本会话内撤销。";
 
             if (MessageBoxX.Show(tip, "提示", MessageBoxButton.YesNo, MessageBoxIcon.Question, DefaultButton.NoCancel) == MessageBoxResult.Yes)
             {
                 try
                 {
-                    selected?.Region?.Dispose();
+                    PushUndo(ExportTemplateFeatureDefinitions());
+                    // 先从集合移除，再释放 HALCON Region，避免删除确认或选中变化重入时访问已释放对象。
                     DATA.Objects.RemoveAt(DATA.selectedindex);
+                    DATA.selectedindex = -1;
+                    selected?.Region?.Dispose();
+                    RefreshRegionDisplay();
+                    LogSession("DRAW", "DELETE", "完成", $"删除后特征数={DATA.Objects.Count}");
                 }
-                catch {; }
+                catch (Exception ex)
+                {
+                    LogSession("DRAW", "DELETE", "异常", "删除模板特征失败", null, ex);
+                    MessageBoxX.Show($"删除失败：{ex.Message}", "提示", MessageBoxButton.OK, MessageBoxIcon.Warning);
+                }
             }
         }
 
@@ -889,6 +1514,63 @@ namespace PositionDetect.ViewModel
         }
 
         /// <summary>
+        /// 将当前会话模型写入独立临时 SHM，供设基准候选模型读回。
+        /// 目标文件不进入工程目录，也不改变已发布模型。
+        /// </summary>
+        /// <param name="filename">本次设基准临时 SHM 完整路径。</param>
+        /// <param name="errorMessage">写入或读回失败时返回的原因。</param>
+        /// <returns>临时 SHM 已写入并可读时返回 true。</returns>
+        public bool OutputModel(string filename, out string errorMessage)
+        {
+            if (!DATA.HasTemplateFeatures)
+            {
+                errorMessage = "请先完成模板特征圈选";
+                return false;
+            }
+            if (DATA.modelID == null || DATA.modelID.Length == 0)
+            {
+                errorMessage = "当前没有预览成功的临时模型";
+                return false;
+            }
+            return TryWriteShapeModelAtomically(DATA.modelID, filename, out errorMessage);
+        }
+
+        /// <summary>
+        /// 将当前会话预览模型直接写入指定候选暂存文件并读回校验，不触碰正式 .shm。
+        /// 正式替换由主工程原子文件事务统一执行，保证 XML/SHM/图片失败时整套回退。
+        /// </summary>
+        public bool WriteSessionModelFile(string filePath, out string errorMessage)
+        {
+            errorMessage = string.Empty;
+            if (DATA.modelID == null || DATA.modelID.Length == 0)
+            {
+                errorMessage = "当前没有预览成功的临时模型";
+                return false;
+            }
+            if (string.IsNullOrWhiteSpace(filePath))
+            {
+                errorMessage = "候选模型暂存路径为空";
+                return false;
+            }
+
+            try
+            {
+                string dir = Path.GetDirectoryName(Path.GetFullPath(filePath));
+                if (!string.IsNullOrWhiteSpace(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+                HOperatorSet.WriteShapeModel(DATA.modelID, filePath);
+                return TryValidateShapeModelFile(filePath, out errorMessage);
+            }
+            catch (Exception ex)
+            {
+                errorMessage = ex.Message;
+                return false;
+            }
+        }
+
+        /// <summary>
         /// 将形状模型安全发布到指定文件。
         /// 临时模型通过 HALCON 读回验证后才覆盖正式文件，避免半写入文件在工程重启或切换后被当作有效模板读取。
         /// </summary>
@@ -913,6 +1595,8 @@ namespace PositionDetect.ViewModel
 
             string targetFile = System.IO.Path.GetFullPath(filename);
             string tempFile = targetFile + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            string replaceBackupFile = targetFile + "." + Guid.NewGuid().ToString("N") + ".replacebak";
+            bool replaced = false;
             try
             {
                 string directory = System.IO.Path.GetDirectoryName(targetFile);
@@ -929,7 +1613,8 @@ namespace PositionDetect.ViewModel
 
                 if (File.Exists(targetFile))
                 {
-                    ReplaceExistingShapeModel(tempFile, targetFile);
+                    File.Replace(tempFile, targetFile, replaceBackupFile);
+                    replaced = true;
                 }
                 else
                 {
@@ -940,12 +1625,28 @@ namespace PositionDetect.ViewModel
             }
             catch (Exception ex)
             {
+                if (replaced && File.Exists(replaceBackupFile))
+                {
+                    try
+                    {
+                        File.Replace(replaceBackupFile, targetFile, null);
+                    }
+                    catch (Exception rollbackException)
+                    {
+                        errorMessage = $"{ex.Message}；恢复旧 .shm 失败：{rollbackException.Message}";
+                        return false;
+                    }
+                }
                 errorMessage = ex.Message;
                 return false;
             }
             finally
             {
                 TryDeleteFile(tempFile);
+                if (replaced)
+                {
+                    TryDeleteFile(replaceBackupFile);
+                }
             }
         }
 
@@ -956,7 +1657,7 @@ namespace PositionDetect.ViewModel
         /// <param name="filename">待验证的临时模型文件完整路径。</param>
         /// <param name="errorMessage">读取失败时的 HALCON 或文件系统原因。</param>
         /// <returns>文件可被 HALCON 读取且模型句柄有效时返回 true。</returns>
-        private static bool TryValidateShapeModelFile(string filename, out string errorMessage)
+        internal static bool TryValidateShapeModelFile(string filename, out string errorMessage)
         {
             errorMessage = string.Empty;
             HTuple validationModelId = null;

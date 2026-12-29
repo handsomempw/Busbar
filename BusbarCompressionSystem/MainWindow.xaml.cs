@@ -61,6 +61,12 @@ namespace BusbarCompressionSystem
         /// 当前打开的 AOI 工具配置窗体；动态密码到期时关闭该窗体，受控补偿参数随权限回收立即离开屏幕。
         /// </summary>
         private Model.FaraVision.SettingForm activeAoiSettingForm;
+        private Model.FaraVision.ModelWindow activeAoiModelWindow;
+        internal Model.FaraVision.ModelWindow ActiveModelWindow
+        {
+            get { return activeAoiModelWindow; }
+            set { activeAoiModelWindow = value; }
+        }
 
         /// <summary>
         /// 标准窗口关闭流程门闩。操作员确认关闭后保持为 true，避免重复保存 AOI 工程或释放设备连接。
@@ -196,6 +202,11 @@ namespace BusbarCompressionSystem
 
             _shutdownStarted = true;
             ShutdownWatchdog shutdownWatchdog = ShutdownWatchdog.Start(TimeSpan.FromSeconds(20));
+            string discardedDraftNotice = DiscardActiveSettingDraft("关软件");
+            if (!string.IsNullOrEmpty(discardedDraftNotice))
+            {
+                NoticeBox.Show(discardedDraftNotice, "草稿已放弃", MessageBoxIcon.Warning, true, 5000);
+            }
             try
             {
                 vml.Main.SaveSettingModel();
@@ -466,7 +477,10 @@ namespace BusbarCompressionSystem
                 CaptureEditingToolSnapshotForAudit();
             }
 
-            var settingForm = new Model.FaraVision.SettingForm(isReadOnly: !hasEditPermission);
+            var settingForm = new Model.FaraVision.SettingForm(isReadOnly: !hasEditPermission)
+            {
+                Owner = this
+            };
             activeAoiSettingForm = settingForm;
             try
             {
@@ -498,6 +512,12 @@ namespace BusbarCompressionSystem
                 {
                     NoticeBox.Show("请先选择目标工程", "提示", MessageBoxIcon.Warning, true, 5000);
                     return;
+                }
+
+                string discardedDraftNotice = DiscardActiveSettingDraft("切工程");
+                if (!string.IsNullOrEmpty(discardedDraftNotice))
+                {
+                    NoticeBox.Show(discardedDraftNotice, "草稿已放弃", MessageBoxIcon.Warning, true, 5000);
                 }
 
                 if (!vml.Main.SavePrjXmls())
@@ -561,25 +581,25 @@ namespace BusbarCompressionSystem
             if (vml.Main.DataModel.FaraVisionDataModel.Settingmodel.permission)
             {
                 string auditId = vml.Main.DataModel.FaraVisionDataModel.Settingmodel.PermissionAuditId;
-                activeAoiSettingForm?.CommitDimensionCompensationEdit();
+                string discardedDraftNotice = DiscardActiveSettingDraft("手动关闭权限");
                 bool saved = TrySaveBeforePermissionClose();
                 DynamicPasswordAuditLogger.Write(auditId, "权限关闭", $"方式=手动, 工程保存={(saved ? "成功" : "失败")}");
 
                 vml.Main.DataModel.FaraVisionDataModel.Settingmodel.permission = false;
-                if (activeAoiSettingForm != null)
-                {
-                    activeAoiSettingForm.Close();
-                }
                 DisposeAoiPermissionAuthService();
 
-                if (saved)
+                string notice = saved
+                    ? "权限已关闭（在线已确认配置已保存）"
+                    : "权限已关闭（在线已确认配置自动保存失败，请检查日志）";
+                if (!string.IsNullOrEmpty(discardedDraftNotice))
                 {
-                    NoticeBox.Show("权限已关闭，配置已自动保存", "提示", MessageBoxIcon.Success, true, 5000);
+                    notice = "权限已关闭。" + discardedDraftNotice;
+                    if (!saved)
+                    {
+                        notice += "（在线已确认配置自动保存未成功，请检查日志）";
+                    }
                 }
-                else
-                {
-                    NoticeBox.Show("权限已关闭，自动保存失败，请检查日志", "提示", MessageBoxIcon.Warning, true, 6000);
-                }
+                NoticeBox.Show(notice, "提示", saved ? MessageBoxIcon.Success : MessageBoxIcon.Warning, true, 6000);
                 return;
             }
 
@@ -663,25 +683,25 @@ namespace BusbarCompressionSystem
                         // 密码过期回调来自第三方库计时器线程，这里切回 UI 线程更新状态
                         Dispatcher.Invoke(() =>
                         {
-                            activeAoiSettingForm?.CommitDimensionCompensationEdit();
+                            string discardedDraftNotice = DiscardActiveSettingDraft("权限到期");
                             bool saved = TrySaveBeforePermissionClose();
                             string auditId = vml.Main.DataModel.FaraVisionDataModel.Settingmodel.PermissionAuditId;
                             DynamicPasswordAuditLogger.Write(auditId, "权限关闭", $"方式=密码过期, 工程保存={(saved ? "成功" : "失败")}");
 
                             vml.Main.DataModel.FaraVisionDataModel.Settingmodel.permission = false;
-                            if (activeAoiSettingForm != null)
-                            {
-                                activeAoiSettingForm.Close();
-                            }
                             DisposeAoiPermissionAuthService();
-                            NoticeBox.Show(
-                                saved
-                                    ? "动态密码已过期，权限已自动关闭，配置已自动保存"
-                                    : "动态密码已过期，权限已自动关闭，自动保存失败，请检查日志",
-                                "提示",
-                                MessageBoxIcon.Warning,
-                                true,
-                                6000);
+                            string notice = saved
+                                ? "动态密码已过期，权限已自动关闭（在线已确认配置已保存）"
+                                : "动态密码已过期，权限已自动关闭（在线已确认配置自动保存失败，请检查日志）";
+                            if (!string.IsNullOrEmpty(discardedDraftNotice))
+                            {
+                                notice = "动态密码已过期，权限已自动关闭。" + discardedDraftNotice;
+                                if (!saved)
+                                {
+                                    notice += "（在线已确认配置自动保存未成功，请检查日志）";
+                                }
+                            }
+                            NoticeBox.Show(notice, "提示", MessageBoxIcon.Warning, true, 6000);
                         });
                     };
                     aoiPermissionAuthService.PasswordExpired += aoiPermissionExpiredHandler;
@@ -808,6 +828,47 @@ namespace BusbarCompressionSystem
         }
 
         /// <summary>
+        /// 权限到期、手动锁权、切工程或关软件时统一放弃工具设置页与模型设置窗未确认草稿。
+        /// 只要任一窗口有未确认草稿（含未失焦文字、未发布特征），统一返回一条“已放弃”提示并写交互日志。
+        /// </summary>
+        private string DiscardActiveSettingDraft(string reason = "权限结束/切工程/关软件")
+        {
+            bool anyDiscarded = false;
+            try
+            {
+                if (activeAoiModelWindow != null)
+                {
+                    bool modelDiscarded = activeAoiModelWindow.DiscardForPermissionLoss(reason);
+                    anyDiscarded |= modelDiscarded;
+                }
+            }
+            catch (Exception ex)
+            {
+                vml.Main.WriteInteractionLog("DRAFT", "DISCARD_MODEL_WINDOW", "异常", $"{reason}：{ex.Message}", null, ex);
+            }
+
+            try
+            {
+                if (activeAoiSettingForm != null)
+                {
+                    bool settingDiscarded = activeAoiSettingForm.TryCloseForPermissionLoss(reason, out _);
+                    anyDiscarded |= settingDiscarded;
+                }
+            }
+            catch (Exception ex)
+            {
+                vml.Main.WriteInteractionLog("DRAFT", "DISCARD_SETTING", "异常", $"{reason}：{ex.Message}", null, ex);
+            }
+
+            string unifiedNotice = anyDiscarded
+                ? "未保存的草稿已放弃，在线配方与工程文件保持上一版"
+                : string.Empty;
+            vml.Main.WriteInteractionLog("DRAFT", "DISCARD_SUMMARY", reason,
+                $"是否有草稿被放弃={anyDiscarded}, 统一提示={(string.IsNullOrEmpty(unifiedNotice) ? "无（本无未保存草稿）" : unifiedNotice)}");
+            return unifiedNotice;
+        }
+
+        /// <summary>
         /// 权限会话结束前执行工程保存，使 <c>permission</c> 和动态密码授权人工号仍处于可审计状态时完成项目 XML 落盘。
         /// 用于手动锁定和动态密码到期回收权限；保存失败不阻断权限关闭流程，异常原因写入现场日志供运维追溯。
         /// </summary>
@@ -923,7 +984,7 @@ namespace BusbarCompressionSystem
 
         private void Button_Click_4(object sender, RoutedEventArgs e)
         {
-            SettingForm sf = new SettingForm();
+            SettingForm sf = new SettingForm { Owner = this };
             sf.ShowDialog();
         }
 

@@ -11,6 +11,8 @@
              d:DesignHeight="450"
              d:DesignWidth="800"
              DataContextChanged="UserControl_DataContextChanged"
+             PreviewKeyDown="UserControl_PreviewKeyDown"
+             Focusable="True"
            >
 <Grid Margin="5"   >
         <Grid.ColumnDefinitions>
@@ -22,7 +24,10 @@
             <RowDefinition/>
             <RowDefinition Height="auto"/>
         </Grid.RowDefinitions>
-        <halcon:HWindowControlWPF Name="HWindow" Grid.Row="0" Grid.RowSpan="2" />
+        <halcon:HWindowControlWPF Name="HWindow" Grid.Row="0" Grid.RowSpan="2"
+                                  HMouseDown="HWindow_HMouseDown"
+                                  HMouseMove="HWindow_HMouseMove"
+                                  HMouseUp="HWindow_HMouseUp" />
         <Grid Grid.Row="0" Grid.Column="1" Grid.RowSpan="2" Width="220">
             <GroupBox Header="特征选择">
                 <Grid Margin="10">
@@ -33,19 +38,22 @@
                         <RowDefinition Height="*"/>
                         <RowDefinition Height="auto"/>
                         <RowDefinition Height="auto"/>
+                        <RowDefinition Height="auto"/>
+                        <RowDefinition Height="auto"/>
                     </Grid.RowDefinitions>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition/>
                         <ColumnDefinition/>
                     </Grid.ColumnDefinitions>
                     <Button Grid.Row="0" Grid.Column="0" Margin="5" Padding="10" Grid.ColumnSpan="2" Content="{Binding DATA.ROIModeStr}" Click="ToggleFeatureEditing_Click"
+                            IsEnabled="{Binding DATA.CanToggleDraw}"
                             ToolTip="继续编辑已保存特征或暂停本轮圈选。绿=包含区，品红=排除区；暂停后仍可预览和发布。"/>
-                    <Button Grid.Row="1" Grid.Column="0" Margin="5" Padding="8" Content="画包含矩形" IsEnabled="{Binding DATA.ROImode}" Background="{Binding DATA.RectangleMmode}" Click="DrawIncludeRectangle_Click"
-                            ToolTip="左键拖出要学习的轮廓区域，合适后点鼠标右键完成。"/>
-                    <Button Grid.Row="1" Grid.Column="1" Margin="5" Padding="8" Content="画包含圆形" IsEnabled="{Binding DATA.ROImode}" Background="{Binding DATA.CircleMode}" Click="DrawIncludeCircle_Click"
-                            ToolTip="左键拖出圆形包含区，合适后点鼠标右键完成。"/>
-                    <Button Grid.Row="2" Grid.Column="0" Margin="5" Padding="8" Grid.ColumnSpan="2" Content="画排除矩形" IsEnabled="{Binding DATA.ROImode}" Background="{Binding DATA.ExcludeRectangleMode}" Click="DrawExcludeRectangle_Click"
-                            ToolTip="框住反光、字符、阴影等不要的区域；建模时从包含区中挖掉。列表中显示为“排除-矩形”。"/>
+                    <Button Grid.Row="1" Grid.Column="0" Margin="5" Padding="8" Content="画包含矩形" IsEnabled="{Binding DATA.CanStartDraw}" Background="{Binding DATA.RectangleMmode}" Click="DrawIncludeRectangle_Click"
+                            ToolTip="左键按住拖动、松开完成；Esc 或“取消本次绘制”取消。一次只画一个。"/>
+                    <Button Grid.Row="1" Grid.Column="1" Margin="5" Padding="8" Content="画包含圆形" IsEnabled="{Binding DATA.CanStartDraw}" Background="{Binding DATA.CircleMode}" Click="DrawIncludeCircle_Click"
+                            ToolTip="左键按住拖动、松开完成；Esc 或“取消本次绘制”取消。一次只画一个。"/>
+                    <Button Grid.Row="2" Grid.Column="0" Margin="5" Padding="8" Grid.ColumnSpan="2" Content="画排除矩形" IsEnabled="{Binding DATA.CanStartDraw}" Background="{Binding DATA.ExcludeRectangleMode}" Click="DrawExcludeRectangle_Click"
+                            ToolTip="框住反光、字符、阴影等不要的区域；建模时从包含区中挖掉。左键拖动松开完成，Esc 取消。"/>
                     <ListBox Grid.Row="3" Grid.Column="0" Grid.ColumnSpan="2" Margin="5" Padding="6" MinHeight="130" ItemsSource="{Binding DATA.Objects}"
                              SelectedIndex="{Binding DATA.selectedindex}"
                              SelectionChanged="FeatureList_SelectionChanged" KeyDown="FeatureList_KeyDown"
@@ -57,15 +65,23 @@
                         </ListBox.ContextMenu>
                     </ListBox>
                     <Button Grid.Row="4" Grid.Column="0" Margin="5" Padding="8" Grid.ColumnSpan="2" Content="删除选中特征"
-                            Click="DeleteSelectedFeature_Click"
-                            ToolTip="删除列表中当前选中的包含区或排除区；删除后需要重新预览并发布。"/>
-                    <Button Grid.Row="5" Grid.Column="0" Margin="5" Padding="8" Grid.ColumnSpan="2" Content="重新示教"
-                            IsEnabled="{Binding DATA.HasAnyTemplateFeatures}" Click="ResetTemplateFeatures_Click"
-                            ToolTip="清空当前会话中的包含区和排除区。已发布模型继续生效，重新预览并发布后才更新工程模型。"/>
+                            IsEnabled="{Binding DATA.CanInteract}" Click="DeleteSelectedFeature_Click"
+                            ToolTip="删除列表中当前选中的包含区或排除区；删除后需要重新预览并发布，可在本会话内撤销。"/>
+                    <Button Grid.Row="5" Grid.Column="0" Margin="5" Padding="8" Grid.ColumnSpan="2" Content="撤销上一步"
+                            IsEnabled="{Binding DATA.CanUndo}" Click="UndoFeature_Click"
+                            ToolTip="撤销本会话中最近一次增删或清空；不修改已发布模型。"/>
+                    <Button Grid.Row="6" Grid.Column="0" Margin="5" Padding="8" Grid.ColumnSpan="2" Content="取消本次绘制"
+                            IsEnabled="{Binding DATA.CanCancelDraw}" Click="CancelDraw_Click"
+                            ToolTip="取消进行中的绘制手势，保留已提交区域。"/>
+                    <Button Grid.Row="7" Grid.Column="0" Margin="5" Padding="8" Grid.ColumnSpan="2" Content="重新示教"
+                            IsEnabled="{Binding DATA.CanInteract}" Click="ResetTemplateFeatures_Click"
+                            ToolTip="清空当前会话中的包含区和排除区，需要二次确认。已发布模型继续生效，重新预览并发布后才更新工程模型。"/>
                 </Grid>
             </GroupBox>
 
         </Grid>
+
+        <TextBlock Grid.Row="2" Grid.ColumnSpan="2" Margin="6,2" Foreground="#444" Text="{Binding DATA.DrawHint}"/>
 
     </Grid>
 </UserControl>

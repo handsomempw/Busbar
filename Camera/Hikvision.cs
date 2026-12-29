@@ -25,6 +25,15 @@ namespace Camera
         /// 相机帧与触发的对应关系由现场时序核对，此标识只用于日志追溯。
         /// </summary>
         public string DiagnosticContext { set; get; }
+        /// <summary>
+        /// 相机回调帧号，用于把收帧、UI 排队、显示、检测与释放串到同一条时间轴。
+        /// </summary>
+        public long FrameId { set; get; }
+        /// <summary>
+        /// 触发模式下 Image 的所有权已交给事件订阅者；相机回调不再释放该对象。
+        /// 订阅者必须在 finally 中释放，避免下一帧到达时的 use-after-dispose。
+        /// </summary>
+        public bool OwnershipTransferred { set; get; }
         public HObject Image { set; get; }
         public int Height { set; get; }
         public int Width { set; get; }
@@ -59,8 +68,19 @@ namespace Camera
                 //byte[] m_pImageDatagray = new byte[pFrameInfo.nWidth * pFrameInfo.nHeight];
                 //IntPtr pImageBuffer = Marshal.AllocHGlobal((int)g_nPayloadSize * 3);
                 int nRet = ConvertTocam(m_pMyCamera, pData, pFrameInfo.nHeight, pFrameInfo.nWidth, pFrameInfo.enPixelType, pImageBuffer);
-                try { Marshal.Copy(pImageBuffer, m_pImageData, 0, pFrameInfo.nWidth * pFrameInfo.nHeight * 3); }
-                catch { }
+                if (nRet != MyCamera.MV_OK)
+                {
+                    return null;
+                }
+                try
+                {
+                    Marshal.Copy(pImageBuffer, m_pImageData, 0, pFrameInfo.nWidth * pFrameInfo.nHeight * 3);
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine($"相机彩色帧复制失败：{ex.Message}");
+                    return null;
+                }
 
                 unsafe
                 {
@@ -91,8 +111,16 @@ namespace Camera
                 byte[] m_pImageData = new byte[pFrameInfo.nWidth * pFrameInfo.nHeight * 3];
                 //IntPtr pImageBuffer = Marshal.AllocHGlobal((int)g_nPayloadSize * 3);
                 int nRet = ConvertTocam(m_pMyCamera, pData, pFrameInfo.nHeight, pFrameInfo.nWidth, pFrameInfo.enPixelType, pImageBuffer);
+                if (nRet != MyCamera.MV_OK)
+                {
+                    return null;
+                }
                 try { Marshal.Copy(pImageBuffer, m_pImageData, 0, pFrameInfo.nWidth * pFrameInfo.nHeight * 3); }
-                catch { }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine($"相机单色帧复制失败：{ex.Message}");
+                    return null;
+                }
                 unsafe
                 {
                     for (int j = 0; j < pFrameInfo.nHeight; j++)
@@ -756,13 +784,15 @@ namespace Camera
                 }
                 else if (bnTriggerModeChecked) //相机一触发模式用来运行图像处理
                 {
+                    // 帧所有权规则（触发模式）：
+                    // - 连续预览：ho_Image 由相机对象持有，下一帧回调开头释放；
+                    // - 触发模式：相机字段置空后按订阅者分别交付所有权；首位接收原帧，其他订阅者收到独立副本。
+                    //   每个消费者在自己的任务 finally 中释放帧，相机不依赖下一帧回调完成清理。
                     stage = "触发图像转换";
                     sw1.Reset();
                     sw1.Start();
-                    ho_Image = CamImageConvert.ImageDataConvet(m_MyCamera, pFrameInfo, m_BufForDriver, pData);
-                    //HOperatorSet.GetImageSize(ho_Image, out w1, out h1);
-                    //HOperatorSet.SetPart(ShowWindow.HalconWindow, 0, 0, h1 - 1, w1 - 1);
-                    //HOperatorSet.DispObj(ho_Image, ShowWindow.HalconWindow);
+                    HObject ownedFrame = CamImageConvert.ImageDataConvet(m_MyCamera, pFrameInfo, m_BufForDriver, pData);
+                    ho_Image = null;
                     sw1.Stop();
                     ts1 = sw1.Elapsed;
                     string s1 = ts1.TotalMilliseconds.ToString("f2");
@@ -770,14 +800,50 @@ namespace Camera
                     WriteCameraDiagnostic($"图像转换完成 {frame} ElapsedMs={callbackWatch.ElapsedMilliseconds} Subscribers={ImageReceived?.GetInvocationList().Length ?? 0}", context);
                     //触发图片接收事件
                     stage = "ImageReceived事件";
-                    ImageReceived.Invoke(this, new MyEventArgs()
+                    var subscribers = ImageReceived?.GetInvocationList();
+                    if (subscribers == null || subscribers.Length == 0 || ownedFrame == null)
                     {
-                        DiagnosticContext = $"CameraID={CameraID} 最近触发=[{context}] {frame}",
-                        Image = ho_Image,
-                        Width = pFrameInfo.nWidth,
-                        Height = pFrameInfo.nHeight
-                    });
-                    WriteCameraDiagnostic($"图像事件返回 {frame} ElapsedMs={callbackWatch.ElapsedMilliseconds}", context);
+                        // 无订阅者或转换失败：本帧无人接管，相机侧立即释放，避免泄漏。
+                        ownedFrame?.Dispose();
+                        WriteCameraDiagnostic($"图像事件跳过并释放本帧 {frame} Subscribers={subscribers?.Length ?? 0}", context);
+                    }
+                    else
+                    {
+                        for (int subscriberIndex = 0; subscriberIndex < subscribers.Length; subscriberIndex++)
+                        {
+                            HObject subscriberFrame = ownedFrame;
+                            if (subscriberIndex > 0)
+                            {
+                                try
+                                {
+                                    HOperatorSet.CopyImage(ownedFrame, out subscriberFrame);
+                                }
+                                catch (Exception copyException)
+                                {
+                                    WriteCameraDiagnostic($"多订阅者帧副本失败 Subscriber={subscriberIndex} {frame} Exception={copyException}", context);
+                                    continue;
+                                }
+                            }
+
+                            try
+                            {
+                                ((EventHandler)subscribers[subscriberIndex]).Invoke(this, new MyEventArgs()
+                                {
+                                    DiagnosticContext = $"CameraID={CameraID} 最近触发=[{context}] {frame}",
+                                    FrameId = (long)pFrameInfo.nFrameNum,
+                                    OwnershipTransferred = true,
+                                    Image = subscriberFrame,
+                                    Width = pFrameInfo.nWidth,
+                                    Height = pFrameInfo.nHeight
+                                });
+                            }
+                            catch (Exception subscriberException)
+                            {
+                                WriteCameraDiagnostic($"图像订阅者异常 Subscriber={subscriberIndex} {frame} Exception={subscriberException}", context);
+                            }
+                        }
+                        WriteCameraDiagnostic($"图像事件返回 {frame} ElapsedMs={callbackWatch.ElapsedMilliseconds} Ownership=Transferred", context);
+                    }
                 }
                 else
                 {

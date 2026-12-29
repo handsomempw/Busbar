@@ -1,13 +1,37 @@
 ﻿using GalaSoft.MvvmLight;
 using HalconDotNet;
+using System;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.Linq;
+using System.Text;
 using System.Windows.Media;
 using System.Xml.Serialization;
 
 namespace PositionDetect
 {
+    /// <summary>
+    /// 模型窗口草稿的四状态闭环：已发布、待预览、待发布、发布失败。仅存在于界面会话，不写 XML。
+    /// </summary>
+    public enum TemplatePublishState
+    {
+        已发布,
+        待预览,
+        待发布,
+        发布失败
+    }
+
+    /// <summary>
+    /// 模板特征绘制的单一活动状态。一次只允许一个绘制手势，避免多个 ROI 标志串台。
+    /// </summary>
+    public enum FeatureDrawMode
+    {
+        None,
+        IncludeRect,
+        IncludeCircle,
+        ExcludeRect
+    }
+
     public class DATA : ObservableObject
     {
         public DATA()
@@ -40,11 +64,103 @@ namespace PositionDetect
                 _ROImode = value;
                 RaisePropertyChanged(() => ROImode);
                 RaisePropertyChanged(() => ROIModeStr);
+                RaisePropertyChanged(() => CanStartDraw);
+                RaisePropertyChanged(() => CanInteract);
+                RaisePropertyChanged(() => CanToggleDraw);
                 RaisePropertyChanged(() => CanPreviewModel);
                 RaisePropertyChanged(() => CanSaveModel);
+                RaisePropertyChanged(() => CanCancelDraw);
+                RaisePropertyChanged(() => CanUndo);
             }
             get { return _ROImode; }
         }
+
+        private FeatureDrawMode _activeDrawMode = FeatureDrawMode.None;
+        /// <summary>
+        /// 当前唯一进行中的特征绘制模式；None 表示空闲。
+        /// </summary>
+        public FeatureDrawMode ActiveDrawMode
+        {
+            get { return _activeDrawMode; }
+            set
+            {
+                if (_activeDrawMode != value)
+                {
+                    _activeDrawMode = value;
+                    RaisePropertyChanged(() => ActiveDrawMode);
+                    RaisePropertyChanged(() => IsDrawing);
+                    RaisePropertyChanged(() => CanStartDraw);
+                    RaisePropertyChanged(() => CanInteract);
+                    RaisePropertyChanged(() => CanToggleDraw);
+                    RaisePropertyChanged(() => CanPreviewModel);
+                    RaisePropertyChanged(() => CanSaveModel);
+                    RaisePropertyChanged(() => CanCancelDraw);
+                    RaisePropertyChanged(() => CanUndo);
+                    RaisePropertyChanged(() => DrawHint);
+                }
+            }
+        }
+
+        private bool _isBusy;
+        /// <summary>
+        /// 预览、建模、发布或会话释放期间为 true，禁止重复点击与危险释放。
+        /// </summary>
+        public bool IsBusy
+        {
+            get { return _isBusy; }
+            set
+            {
+                if (_isBusy != value)
+                {
+                    _isBusy = value;
+                    RaisePropertyChanged(() => IsBusy);
+                    RaisePropertyChanged(() => CanStartDraw);
+                    RaisePropertyChanged(() => CanInteract);
+                    RaisePropertyChanged(() => CanToggleDraw);
+                    RaisePropertyChanged(() => CanPreviewModel);
+                    RaisePropertyChanged(() => CanSaveModel);
+                    RaisePropertyChanged(() => CanCancelDraw);
+                    RaisePropertyChanged(() => CanUndo);
+                    RaisePropertyChanged(() => DrawHint);
+                }
+            }
+        }
+
+        public bool IsDrawing { get { return _activeDrawMode != FeatureDrawMode.None; } }
+        public bool CanStartDraw { get { return _ROImode && !IsDrawing && !_isBusy; } }
+        public bool CanInteract { get { return !IsDrawing && !_isBusy; } }
+        public bool CanToggleDraw { get { return !IsDrawing && !_isBusy; } }
+        public bool CanCancelDraw { get { return IsDrawing; } }
+
+        private bool _canUndo;
+        public bool CanUndo
+        {
+            get { return _canUndo && !IsDrawing && !_isBusy; }
+            set
+            {
+                _canUndo = value;
+                RaisePropertyChanged(() => CanUndo);
+            }
+        }
+
+        private string _drawHint = "空闲";
+        public string DrawHint
+        {
+            get
+            {
+                if (_isBusy) { return "计算或发布中，请稍候…"; }
+                if (_activeDrawMode == FeatureDrawMode.IncludeRect) { return "左键拖动画包含矩形，松开完成；Esc 取消"; }
+                if (_activeDrawMode == FeatureDrawMode.IncludeCircle) { return "左键拖动画包含圆形，松开完成；Esc 取消"; }
+                if (_activeDrawMode == FeatureDrawMode.ExcludeRect) { return "左键拖动画排除矩形，松开完成；Esc 取消"; }
+                return _drawHint;
+            }
+            set
+            {
+                _drawHint = value;
+                RaisePropertyChanged(() => DrawHint);
+            }
+        }
+
         public string ROIModeStr
         {
             get
@@ -94,12 +210,29 @@ namespace PositionDetect
         /// 特征列表当前选中项，用于红色强调和删除目标定位；-1 表示当前没有选中区域。
         /// </summary>
         public int selectedindex { set; get; } = -1;
+        private SolidColorBrush _circleMode = Brushes.White;
         [XmlIgnore]
-        public SolidColorBrush CircleMode { set; get; } = Brushes.White;
+        public SolidColorBrush CircleMode
+        {
+            get { return _circleMode; }
+            set { _circleMode = value; RaisePropertyChanged(() => CircleMode); }
+        }
+
+        private SolidColorBrush _rectangleMmode = Brushes.White;
         [XmlIgnore]
-        public SolidColorBrush RectangleMmode { set; get; } = Brushes.White;
+        public SolidColorBrush RectangleMmode
+        {
+            get { return _rectangleMmode; }
+            set { _rectangleMmode = value; RaisePropertyChanged(() => RectangleMmode); }
+        }
+
+        private SolidColorBrush _excludeRectangleMode = Brushes.White;
         [XmlIgnore]
-        public SolidColorBrush ExcludeRectangleMode { set; get; } = Brushes.White;
+        public SolidColorBrush ExcludeRectangleMode
+        {
+            get { return _excludeRectangleMode; }
+            set { _excludeRectangleMode = value; RaisePropertyChanged(() => ExcludeRectangleMode); }
+        }
 
         /// <summary>
         /// 最近一次预览生成的诊断摘要（分值、角度、耗时或失败原因），供模型设置状态栏展示。
@@ -169,7 +302,7 @@ namespace PositionDetect
         /// </summary>
         public bool CanPreviewModel
         {
-            get { return HasTemplateFeatures; }
+            get { return HasTemplateFeatures && !IsDrawing && !_isBusy; }
         }
 
         /// <summary>
@@ -177,8 +310,75 @@ namespace PositionDetect
         /// </summary>
         public bool CanSaveModel
         {
-            get { return HasTemplateFeatures && modelID != null; }
+            get
+            {
+                if (IsDrawing || _isBusy)
+                {
+                    return false;
+                }
+                if (PublishState != TemplatePublishState.待发布 && PublishState != TemplatePublishState.发布失败)
+                {
+                    return false;
+                }
+                return (HasTemplateFeatures && modelID != null) || CanPublishReferenceOnly;
+            }
         }
+
+        private TemplatePublishState _publishState = TemplatePublishState.已发布;
+        /// <summary>当前模型窗口草稿的四状态闭环状态。</summary>
+        [XmlIgnore]
+        public TemplatePublishState PublishState
+        {
+            get { return _publishState; }
+            set
+            {
+                if (_publishState != value)
+                {
+                    _publishState = value;
+                    _isTemplateRecipeDirty = value != TemplatePublishState.已发布;
+                    RaisePropertyChanged(() => PublishState);
+                    RaisePropertyChanged(() => PublishStateText);
+                    RaisePropertyChanged(() => IsTemplateRecipeDirty);
+                    RaisePropertyChanged(() => CanSaveModel);
+                }
+            }
+        }
+
+        [XmlIgnore]
+        public string PublishStateText { get { return _publishState.ToString(); } }
+
+        private bool _canPublishReferenceOnly;
+        /// <summary>高级路径只校准基准未更换模型时，允许无会话 modelID 发布参考位姿。</summary>
+        [XmlIgnore]
+        public bool CanPublishReferenceOnly
+        {
+            get { return _canPublishReferenceOnly; }
+            set
+            {
+                if (_canPublishReferenceOnly != value)
+                {
+                    _canPublishReferenceOnly = value;
+                    RaisePropertyChanged(() => CanPublishReferenceOnly);
+                    RaisePropertyChanged(() => CanSaveModel);
+                }
+            }
+        }
+
+        /// <summary>本次预览匹配得到的参考行坐标（px），仅会话内使用。</summary>
+        [XmlIgnore]
+        public double PreviewRefRow { set; get; }
+
+        /// <summary>本次预览匹配得到的参考列坐标（px），仅会话内使用。</summary>
+        [XmlIgnore]
+        public double PreviewRefCol { set; get; }
+
+        /// <summary>本次预览匹配得到的参考角度（deg），仅会话内使用。</summary>
+        [XmlIgnore]
+        public double PreviewRefAngleDeg { set; get; }
+
+        /// <summary>本次预览匹配分值，仅会话内状态栏展示。</summary>
+        [XmlIgnore]
+        public double PreviewRefScore { set; get; }
 
         private HTuple _modelID = null;
         /// <summary>
@@ -210,6 +410,7 @@ namespace PositionDetect
         private void Objects_CollectionChanged(object sender, NotifyCollectionChangedEventArgs e)
         {
             modelID = null;
+            CanPublishReferenceOnly = false;
             LastPreviewSummary = string.Empty;
             if (!SuppressTemplateRecipeChangeTracking)
             {
@@ -220,6 +421,7 @@ namespace PositionDetect
             RaisePropertyChanged(() => ROIModeStr);
             RaisePropertyChanged(() => CanPreviewModel);
             RaisePropertyChanged(() => CanSaveModel);
+            RaisePropertyChanged(() => CanUndo);
         }
 
         /// <summary>
@@ -250,5 +452,43 @@ namespace PositionDetect
             }
         }
 
+    }
+
+    /// <summary>
+    /// 模板特征绘制会话的最小结构化日志，落盘到与主工程一致的“日志\交互治理\yyyyMMdd.txt”。
+    /// 只在绘制开始/完成/取消、预览/发布耗时和异常时调用，禁止在 MouseMove 中逐点写日志。
+    /// </summary>
+    internal static class SessionDiagnostics
+    {
+        private static readonly object SyncRoot = new object();
+
+        internal static void Log(string category, string action, string stage, string details,
+            long? elapsedMs = null, Exception ex = null)
+        {
+            try
+            {
+                string line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}]"
+                    + $"[类别={category}][动作={action}][阶段={stage}]"
+                    + (elapsedMs.HasValue ? $"[耗时Ms={elapsedMs.Value}]" : string.Empty)
+                    + $"[详情={details}]";
+                if (ex != null)
+                {
+                    line += $"[异常={ex.GetType().Name}: {ex.Message}]";
+                }
+
+                lock (SyncRoot)
+                {
+                    string directory = System.IO.Path.Combine(Environment.CurrentDirectory, "日志", "交互治理");
+                    System.IO.Directory.CreateDirectory(directory);
+                    System.IO.File.AppendAllText(
+                        System.IO.Path.Combine(directory, $"{DateTime.Now:yyyyMMdd}.txt"),
+                        line + Environment.NewLine, Encoding.UTF8);
+                }
+            }
+            catch
+            {
+                // 诊断日志失败不得影响现场绘制
+            }
+        }
     }
 }

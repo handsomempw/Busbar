@@ -10,8 +10,12 @@
         mc:Ignorable="d"
         WindowStartupLocation="CenterScreen" WindowState="Maximized"
         Title="工具设置" Height="1020" Width="1200"
+        InteropOwnersMask="False"
            SizeChanged="WindowX_SizeChanged"
            Loaded="WindowX_Loaded"
+           Closing="WindowX_Closing"
+           PreviewKeyDown="WindowX_PreviewKeyDown"
+           Deactivated="WindowX_Deactivated"
            MinWidth="1000"
         >
     <p:WindowX.DataContext>
@@ -160,21 +164,18 @@
         <ScrollViewer  Grid.Row="0" Grid.Column="0"  HorizontalAlignment="Center" VerticalAlignment="Center" x:Name="BackFrame" 
                        Background="Transparent"  HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Disabled"  
                        Cursor="SizeAll" Margin="5" Focusable="False" >
-            <ContentControl  Width="{Binding Source={StaticResource Locator},Path=Main.DataModel.FaraVisionDataModel.Processmodel.ShowBitmapSource.Width}"
-                             Height="{Binding Source={StaticResource Locator},Path=Main.DataModel.FaraVisionDataModel.Processmodel.ShowBitmapSource.Height}"
-                             Background="Transparent" 
-                             MouseLeftButtonDown="ContentControl_MouseLeftButtonDown"  
+            <ContentControl  Background="Transparent"
+                             MouseLeftButtonDown="ContentControl_MouseLeftButtonDown"
                              MouseLeftButtonUp="ContentControl_MouseLeftButtonUp"
                              MouseMove="ContentControl_MouseMove"
-                             MouseWheel="ContentControl_MouseWheel" >
-                <Canvas Grid.Column="0" x:Name="show_image_canvas"  RenderTransform="{StaticResource Imageview}"   
+                             MouseWheel="ContentControl_MouseWheel"
+                             LostMouseCapture="ContentControl_LostMouseCapture" >
+                <Canvas Grid.Column="0" x:Name="show_image_canvas"  RenderTransform="{StaticResource Imageview}"
                         RenderOptions.BitmapScalingMode="NearestNeighbor">
 
-                    <!--<Image x:Name="show_image_ctr"   Source="{Binding Source={StaticResource Locator},Path=Main.DATA.srcbitmapsource}"  ></Image>-->
-                    <Image x:FieldModifier="public" x:Name="show_image_ctr"  
-                           Source="{Binding Source={StaticResource Locator},Path=Main.DataModel.FaraVisionDataModel.Processmodel.ShowBitmapSource}"
-                           MouseMove="Show_image_ctr_MouseMove" Panel.ZIndex="0" 
-                           Stretch="Uniform"  
+                    <Image x:FieldModifier="public" x:Name="show_image_ctr"
+                           MouseMove="Show_image_ctr_MouseMove" Panel.ZIndex="0"
+                           Stretch="Fill"
                            RenderOptions.BitmapScalingMode="NearestNeighbor"  >
                         <Image.Effect>
                             <!--自带效果-->
@@ -414,8 +415,8 @@
                                 Name="ApplyAll"
                                 Click="ApplyAll_Click"
                                 Visibility="{Binding TestMode,Converter={StaticResource TestMode2Visibility_TemplateMatchJudge}}"
-                                ToolTip="将当前工具的X/Y偏差、角度偏差、合格分值、候选搜索下限和比例参数复制到全部工具；不会复制ROI、模型文件和基准点。"
-                                >同步阈值到全部工具</Button>
+                                ToolTip="检查当前工具参数；完成修改后点击保存工程。该操作不会复制到其他工具。"
+                                >应用当前工具参数</Button>
                         <TextBox Grid.Row="3" Grid.Column="1" VerticalAlignment="Center" Margin="2,2,100,2" Text="{Binding MinScore}"
                                  ToolTip="合格分值下限：范围0.1～1.0；候选达到该分值才判 OK，设基准与预览保存同样使用。"/>
                         <TextBox Grid.Row="4" Grid.Column="1" VerticalAlignment="Center" Margin="2,2,100,2" Text="{Binding CandidateMinScore}"
@@ -1095,9 +1096,9 @@
                         <TextBlock Grid.Row="2" Grid.Column="0" Margin="5">NG1输出命令:</TextBlock>
                         <TextBlock Grid.Row="3" Grid.Column="0" Margin="5">NG2输出命令;</TextBlock>
 
-                        <TextBox Grid.Row="1" Grid.Column="1" Margin="2" Padding="2" Text="{Binding OKCMD}" MinWidth="120" MaxWidth="200"/>
-                        <TextBox Grid.Row="2" Grid.Column="1" Margin="2" Padding="2" Text="{Binding NG1CMD}" MinWidth="120" MaxWidth="200"/>
-                        <TextBox Grid.Row="3" Grid.Column="1" Margin="2" Padding="2" Text="{Binding NG2CMD}" MinWidth="120" MaxWidth="200"/>
+                        <TextBox Grid.Row="1" Grid.Column="1" Margin="2" Padding="2" Text="{Binding OKCMD, UpdateSourceTrigger=PropertyChanged}" MinWidth="120" MaxWidth="200"/>
+                        <TextBox Grid.Row="2" Grid.Column="1" Margin="2" Padding="2" Text="{Binding NG1CMD, UpdateSourceTrigger=PropertyChanged}" MinWidth="120" MaxWidth="200"/>
+                        <TextBox Grid.Row="3" Grid.Column="1" Margin="2" Padding="2" Text="{Binding NG2CMD, UpdateSourceTrigger=PropertyChanged}" MinWidth="120" MaxWidth="200"/>
                     </Grid>
 
                 </GroupBox>
@@ -1131,6 +1132,14 @@
             <TextBlock Text="{Binding TColor.G,StringFormat=\,{0}}" ToolTip="绿"/>
             <TextBlock Margin="0,0,15,0" Text="{Binding TColor.B,StringFormat=\,{0}}" ToolTip="蓝" />
 
+            <TextBlock x:Name="DraftStatusText" Margin="15,0,10,0" VerticalAlignment="Center" Foreground="#B45309"
+                       Text="草稿状态：无未保存修改（在线 AOI 使用已确认配方）"/>
+            <Button x:Name="CancelRoiDrawingButton" Margin="4,0" Padding="10,3" Click="CancelCurrentRoiDrawing_Click"
+                    ToolTip="取消正在画的一笔或当前ROI选择状态，保留草稿中已确认的值；Esc 同样可用">取消本次绘制</Button>
+            <Button x:Name="SaveDraftProjectButton" Margin="4,0" Padding="10,3" Click="SaveDraftProjectButton_Click"
+                    ToolTip="把草稿复印一份应用到在线并写入工程 XML/示教图（深拷贝不共用引用）。保存不关闭窗口、不销毁草稿；无未保存修改时按钮置灰。模板特征与模型基准也可在模型窗口“保存并发布”（下一帧生效）">保存工程</Button>
+            <Button x:Name="DiscardDraftButton" Margin="4,0" Padding="10,3" Click="DiscardDraftButton_Click"
+                    ToolTip="放弃窗口内未保存修改，草稿恢复为在线当前版本（窗口保持打开，在线与工程文件不变）">放弃修改</Button>
         </WrapPanel>
 
     </Grid>

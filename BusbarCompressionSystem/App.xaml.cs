@@ -15,6 +15,7 @@ using System.Configuration;
 using System.Data;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading.Tasks;
 using System.Windows;
 using BusbarCompressionSystem.Utils;
@@ -37,6 +38,10 @@ namespace BusbarCompressionSystem
 
             // 注册全局异常处理器，防止应用程序闪退
             this.DispatcherUnhandledException += App_DispatcherUnhandledException;
+            // 非 UI 线程异常与后台任务未观察异常只做落盘取证：
+            // .NET Framework 下 AppDomain.UnhandledException 不能阻止进程终止，但能留下工具、线程与堆栈证据。
+            AppDomain.CurrentDomain.UnhandledException += AppDomain_UnhandledException;
+            TaskScheduler.UnobservedTaskException += TaskScheduler_UnobservedTaskException;
 
             Window startupWindow = DualYDeploymentBootstrap.ShouldUseDualYWindow()
                 ? (Window)new DualYMainWindow()
@@ -56,10 +61,10 @@ namespace BusbarCompressionSystem
             try
             {
                 // 使用现有的错误日志系统记录异常
-                LogExceptionToExistingSystem(e.Exception);
+                LogExceptionToExistingSystem(e.Exception, "UI线程");
 
                 // 显示简洁的错误消息（符合用户偏好的简洁显示原则）
-                MessageBox.Show($"程序异常：{e.Exception.Message}\n\n详情已记录到错误日志",
+                MessageBox.Show($"操作未完成，当前配置与在线配方保持不变。\n原因：{e.Exception.Message}\n\n详情已记录到错误日志",
                                "系统异常",
                                MessageBoxButton.OK,
                                MessageBoxImage.Warning);
@@ -76,16 +81,36 @@ namespace BusbarCompressionSystem
             }
         }
 
+        /// <summary>非 UI 线程未捕获异常：只记录日志，不阻止 .NET Framework 终止进程。</summary>
+        private void AppDomain_UnhandledException(object sender, UnhandledExceptionEventArgs e)
+        {
+            LogExceptionToExistingSystem(e.ExceptionObject as Exception, "非UI线程未处理异常", e.IsTerminating);
+        }
+
+        /// <summary>后台任务未观察异常：记录日志并标记为已观察，避免终结器阶段再抛。</summary>
+        private void TaskScheduler_UnobservedTaskException(object sender, UnobservedTaskExceptionEventArgs e)
+        {
+            LogExceptionToExistingSystem(e.Exception, "后台任务未观察异常", false);
+            e.SetObserved();
+        }
+
         /// <summary>
-        /// 使用现有日志系统记录异常信息
+        /// 使用现有日志系统记录异常信息，并同步写入交互治理结构化日志，便于按阶段定位。
         /// </summary>
         /// <param name="exception">异常对象</param>
-        private void LogExceptionToExistingSystem(Exception exception)
+        /// <param name="stage">异常阶段，如 UI线程、非UI线程、后台任务</param>
+        /// <param name="isTerminating">是否导致进程终止</param>
+        private void LogExceptionToExistingSystem(Exception exception, string stage = "UI线程", bool isTerminating = false)
         {
             try
             {
-                // 构建异常信息字符串（与现有日志格式保持一致）
-                string errorContent = $"全局异常捕获 - {exception.GetType().Name}: {exception.Message}";
+                if (exception == null)
+                {
+                    return;
+                }
+
+                int threadId = System.Threading.Thread.CurrentThread.ManagedThreadId;
+                string errorContent = $"全局异常捕获[{stage}] Terminating={isTerminating} Thread={threadId} - {exception.GetType().Name}: {exception.Message}";
 
                 // 使用现有的错误日志目录结构：日志\错误\yyyyMMdd.txt
                 string filename = $"{Environment.CurrentDirectory}\\日志\\错误\\{DateTime.Now.ToString("yyyyMMdd")}.txt";
@@ -101,12 +126,17 @@ namespace BusbarCompressionSystem
                                   $"内部异常: {exception.InnerException?.Message ?? "无"}\n" +
                                   $"{"".PadRight(80, '-')}\n";
 
-                // 写入到现有错误日志文件
                 using (StreamWriter sw = new StreamWriter(filename, true))
                 {
                     sw.WriteLine(logContent);
-                    sw.Close();
                 }
+
+                string interactionDir = Path.Combine(Environment.CurrentDirectory, "日志", "交互治理");
+                Directory.CreateDirectory(interactionDir);
+                File.AppendAllText(Path.Combine(interactionDir, $"{DateTime.Now:yyyyMMdd}.txt"),
+                    $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}][类别=EXCEPTION][动作=GLOBAL][阶段={stage}]"
+                    + $"[Terminating={isTerminating}][Thread={threadId}][异常={exception.GetType().Name}: {exception.Message}]"
+                    + $"[堆栈={exception.StackTrace}]{Environment.NewLine}", Encoding.UTF8);
             }
             catch
             {

@@ -6,13 +6,14 @@
         xmlns:local="clr-namespace:BusbarCompressionSystem.Model.FaraVision"
         xmlns:p="clr-namespace:Panuon.WPF.UI;assembly=Panuon.WPF.UI"
         p:WindowXCaption.Background="#666666"
-        p:WindowXCaption.Height="45"  
+        p:WindowXCaption.Height="45"
         WindowStartupLocation="CenterScreen"
+        InteropOwnersMask="False"
            Loaded="WindowX_Loaded"
            Closing="WindowX_Closing"
        p:WindowXCaption.Foreground="WhiteSmoke"
             xmlns:ctr="clr-namespace:PositionDetect;assembly=PositionDetect"
-        Title="模板模型设置" Height="580" Width="900" MinHeight="540" MinWidth="860">
+        Title="模板模型设置" Height="600" Width="940" MinHeight="550" MinWidth="880">
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition/>
@@ -22,25 +23,31 @@
         <Border Grid.Row="1" Background="#F3F3F3" BorderBrush="#D0D0D0" BorderThickness="0,1,0,0" Padding="8">
             <DockPanel LastChildFill="True">
                 <TextBlock DockPanel.Dock="Top" Name="ModelStatusText" Margin="4,0,4,6" FontWeight="Bold" Foreground="#444"
-                           Text="模型状态：未导出"/>
-                <WrapPanel DockPanel.Dock="Bottom" HorizontalAlignment="Center">
+                           TextWrapping="Wrap"
+                           Text="模型状态：[已发布] 未导出"/>
+                <WrapPanel x:Name="BottomButtonPanel" DockPanel.Dock="Bottom" HorizontalAlignment="Center">
                     <Button Margin="4" Padding="12,6" MinWidth="130" Background="Orange" Foreground="White"
                             p:ButtonHelper.CornerRadius="10" Name="previewGenerateModel" Click="previewGenerateModel_Click"
                             IsEnabled="{Binding Source={StaticResource Locator},Path=PositionDetectViewModel.DATA.CanPreviewModel}"
-                            ToolTip="按包含区减排除区生成临时模型。红色=实际模型边缘；状态栏显示分值、角度和耗时。">预览生成模型</Button>
+                            ToolTip="按包含区减排除区在后台生成临时模型。成功后自动用示教图特征位置设定基准并显示分值与红色模型边缘，进入待发布；未发布前在线仍用旧模型。">预览生成模型</Button>
                     <Button Margin="4" Padding="12,6" MinWidth="130" Background="SeaGreen" Foreground="White"
                             p:ButtonHelper.CornerRadius="10" Name="exportModel" Click="exportModel_Click"
                             IsEnabled="{Binding Source={StaticResource Locator},Path=PositionDetectViewModel.DATA.CanSaveModel}"
-                            ToolTip="把当前示教配方写入 Tool XML 的配方节点，并发布同序号 .shm；其他工具参数仍由设置页保存，成功后立即重载在线模型并同步工程快照。">保存并发布</Button>
+                            ToolTip="发布当前预览通过的模板模型与基准（成套替换 .shm 与 XML，任一步失败整套回退）。成功提示“已发布，下一帧生效”，无需先保存工程；待预览或已发布状态按钮置灰。">保存并发布</Button>
                     <Button Margin="4" Padding="12,6" MinWidth="130" Background="OrangeRed" Foreground="White"
                             p:ButtonHelper.CornerRadius="10" Name="loadshmfromfile" Click="loadshmfromfile_Click"
-                            ToolTip="立即读取工程目录下的 Tool序号.shm；软件启动、照片测试和在线检测仍会自动检查加载。">加载已发布模型</Button>
-                    <Button Margin="4" Padding="12,6" MinWidth="150" Background="#333333" Foreground="White"
-                            p:ButtonHelper.CornerRadius="10" Name="getinitpositionbymodelimage" Click="getinitpositionbymodelimage_Click"
-                            ToolTip="用当前工具的角度偏差与候选搜索下限做一次匹配，并写入基准；结果会显示分值、角度和耗时。">用模板图设基准点</Button>
-                    <Button Margin="4" Padding="12,6" MinWidth="150" Background="#555555" Foreground="White"
-                            p:ButtonHelper.CornerRadius="10" Name="getinitpositonfromimagefile" Click="getinitpositonfromimagefile_Click"
-                            ToolTip="选择一张现场图片，按当前工具参数匹配后写入基准X/Y；失败时会显示原因、分值与耗时。">用现场图设基准点</Button>
+                            IsEnabled="{Binding Source={StaticResource Locator},Path=PositionDetectViewModel.DATA.CanInteract}"
+                            ToolTip="把当前在线已发布的模型特征、基准与示教图复印回本窗口草稿，回到“已发布”状态；不直接改动在线模型。">加载已发布模型</Button>
+                    <Button x:Name="RecalibrateBaseButton" Margin="8,4,4,4" Padding="8,2" Height="26" FontSize="12"
+                            VerticalAlignment="Center" Background="#E8E8E8" Foreground="#444" BorderBrush="#B0B0B0"
+                            p:ButtonHelper.CornerRadius="6" Content="重新校准基准" Click="recalibrateBase_Click"
+                            IsEnabled="{Binding Source={StaticResource Locator},Path=PositionDetectViewModel.DATA.CanInteract}"
+                            ToolTip="高级操作（次级入口）：用当前示教标准图重新匹配并重新定零点。后果：新基准替换后，匹配偏差和下游跟随框会相对新零点整体偏移。点击先弹确认，确认后进入“待发布”，点“保存并发布”后才下一帧生效；未预览新模型时仅校准已发布模型的基准。"/>
+                    <Button x:Name="RevertModelDraftButton" Margin="4" Padding="8,2" Height="26" FontSize="12"
+                            VerticalAlignment="Center" Background="#E8E8E8" Foreground="#444" BorderBrush="#B0B0B0"
+                            p:ButtonHelper.CornerRadius="6" Content="放弃未发布修改" Click="revertModelDraft_Click"
+                            IsEnabled="{Binding Source={StaticResource Locator},Path=PositionDetectViewModel.DATA.CanInteract}"
+                            ToolTip="放弃本窗口未发布的特征/基准修改并把在线已发布版本复印回草稿，回到“已发布”；在线模型与工程文件不变。"/>
                 </WrapPanel>
             </DockPanel>
         </Border>

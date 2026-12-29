@@ -20,18 +20,8 @@
             <RowDefinition/>
             <RowDefinition Height="auto"/>
         </Grid.RowDefinitions>
+        <!-- 悬浮不再弹出放大模板照片（去掉 Border.ToolTip 中的大图预览），工具显示与列表点击行为不变 -->
         <Border Margin="2" BorderThickness="1" BorderBrush="Orange" CornerRadius="10" Background="#99FFFFFF"  >
-            <Border.ToolTip>
-                <StackPanel Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Bottom" Orientation="Vertical" >
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
-                        <TextBlock    Foreground="Orange" Text="{Binding Index }"/>
-                        <TextBlock    Foreground="DarkBlue" Text="{Binding Name }" Margin="0,0,10,0"/>
-                        <TextBlock HorizontalAlignment="Center">模板照片</TextBlock>
-                    </StackPanel>
-                    <Image   HorizontalAlignment="Center" Source="{Binding BitmapSource}"/>
-                </StackPanel>
-            </Border.ToolTip>
-
             <Image Margin="0" Source="{Binding  CurrentBitmapSource}"/>
         </Border>
         <!--<Border Margin="2" BorderThickness="1" BorderBrush="Orange" CornerRadius="10" Background="#99FFFFFF"  Visibility="Collapsed">

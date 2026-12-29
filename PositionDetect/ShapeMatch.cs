@@ -39,6 +39,152 @@ namespace PositionDetect
         /// </summary>
         public DateTime LoadedModelWriteTimeUtc { get; private set; } = DateTime.MinValue;
 
+        /// <summary>已发布但尚未切换上线的候选模型句柄；只读入并校验，下一帧 AOI 入口整套切换。</summary>
+        private HTuple _pendingModelId;
+        private string _pendingModelPath = string.Empty;
+        private DateTime _pendingModelWriteTimeUtc = DateTime.MinValue;
+
+        /// <summary>
+        /// 发布回滚失败等场景置位：禁止执行前按磁盘文件时间自动加载可能残留的失败版本，
+        /// 直到模型句柄重新初始化、候选切换成功或工程重新加载。
+        /// </summary>
+        public bool AutoReloadBlockedFromDisk { get; private set; }
+
+        /// <summary>是否存在待下一帧 AOI 入口切换的已发布模型。</summary>
+        public bool HasPendingModel { get { return _pendingModelId != null && _pendingModelId.Length > 0; } }
+
+        /// <summary>
+        /// 从已发布的 .shm 读取候选模型句柄并校验，暂不替换在线句柄。
+        /// 不做 SN 等待：下一帧 AOI 入口（或下一次显式调用 ApplyPendingModel）立即切换。
+        /// </summary>
+        /// <param name="filename">经临时文件写入和 HALCON 读回校验的正式 SHM 路径。</param>
+        /// <param name="errorMessage">候选文件不存在或读回失败时的原因。</param>
+        /// <returns>候选 SHM 已读回并登记时返回 true。</returns>
+        public bool PrepareModelFromDisk(string filename, out string errorMessage)
+        {
+            errorMessage = string.Empty;
+            HTuple candidate = null;
+            try
+            {
+                if (string.IsNullOrWhiteSpace(filename) || !System.IO.File.Exists(filename))
+                {
+                    errorMessage = "已发布的模型文件不存在";
+                    return false;
+                }
+
+                HOperatorSet.ReadShapeModel(filename, out candidate);
+                if (candidate == null || candidate.Length == 0)
+                {
+                    errorMessage = "HALCON 未返回有效模型句柄";
+                    ClearShapeModelHandle(candidate);
+                    return false;
+                }
+
+                string fullPath = System.IO.Path.GetFullPath(filename);
+                DateTime writeTimeUtc = System.IO.File.GetLastWriteTimeUtc(fullPath);
+                DiscardPendingModel();
+                _pendingModelId = candidate;
+                candidate = null;
+                _pendingModelPath = fullPath;
+                _pendingModelWriteTimeUtc = writeTimeUtc;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                errorMessage = $"候选模型校验失败：{ex.Message}";
+                ClearShapeModelHandle(candidate);
+                return false;
+            }
+        }
+
+        /// <summary>兼容旧调用签名：不再读取或比较 SN，直接登记下一帧切换候选。</summary>
+        public bool PrepareModelFromDisk(string filename, string currentProductSn, out string errorMessage)
+        {
+            return PrepareModelFromDisk(filename, out errorMessage);
+        }
+
+        /// <summary>
+        /// 下一帧 AOI 入口切换候选模型；成功才释放旧句柄并更新加载状态。
+        /// 不检查 SN，首次发布（内存无旧模型）同样直接挂载候选句柄。
+        /// </summary>
+        /// <param name="errorMessage">模型切换失败时返回失败原因。</param>
+        /// <returns>候选已成功切换（或无候选）返回 true；模型切换失败时返回 false。</returns>
+        public bool ApplyPendingModel(out string errorMessage)
+        {
+            errorMessage = string.Empty;
+            if (!HasPendingModel)
+            {
+                return true;
+            }
+
+            HTuple candidate = _pendingModelId;
+            string candidatePath = _pendingModelPath;
+            DateTime candidateTime = _pendingModelWriteTimeUtc;
+            _pendingModelId = null;
+            _pendingModelPath = string.Empty;
+            _pendingModelWriteTimeUtc = DateTime.MinValue;
+
+            try
+            {
+                if (candidate == null || candidate.Length == 0)
+                {
+                    errorMessage = "候选模型句柄无效";
+                    ClearShapeModelHandle(candidate);
+                    SyncLoadedWriteTimeToDisk();
+                    return false;
+                }
+
+                HTuple previousModelId = modelID;
+                modelID = candidate;
+                ModelLoaded = true;
+                LoadedModelPath = candidatePath;
+                LoadedModelWriteTimeUtc = candidateTime;
+                AutoReloadBlockedFromDisk = false;
+                ClearShapeModelHandle(previousModelId);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                errorMessage = ex.Message;
+                ClearShapeModelHandle(candidate);
+                SyncLoadedWriteTimeToDisk();
+                return false;
+            }
+        }
+
+        /// <summary>兼容旧调用签名：忽略 SN，下一帧直接切换。</summary>
+        public bool ApplyPendingModel(string currentProductSn, out string errorMessage)
+        {
+            return ApplyPendingModel(out errorMessage);
+        }
+
+        /// <summary>禁止按磁盘时间自动重载，避免发布回退不完全时把失败文件装进内存。</summary>
+        public void BlockAutoReloadFromDisk()
+        {
+            AutoReloadBlockedFromDisk = true;
+            DiscardPendingModel();
+            SyncLoadedWriteTimeToDisk();
+        }
+
+        /// <summary>对齐内存已加载模型的时间戳与磁盘当前文件，避免回退成功后重复热加载。</summary>
+        public void SyncLoadedWriteTimeToDisk()
+        {
+            if (ModelLoaded && !string.IsNullOrWhiteSpace(LoadedModelPath)
+                && System.IO.File.Exists(LoadedModelPath))
+            {
+                LoadedModelWriteTimeUtc = System.IO.File.GetLastWriteTimeUtc(LoadedModelPath);
+            }
+        }
+
+        /// <summary>放弃尚未切换上线的候选模型，用于发布回滚、工程切换或会话结束。</summary>
+        public void DiscardPendingModel()
+        {
+            ClearShapeModelHandle(_pendingModelId);
+            _pendingModelId = null;
+            _pendingModelPath = string.Empty;
+            _pendingModelWriteTimeUtc = DateTime.MinValue;
+        }
+
         /// <summary>
         /// 判断内存中的形状模型是否对应指定文件，且磁盘文件未晚于本次加载时间。
         /// 文件在加载后被移走时，内存句柄仍可服务当前进程，生产检测继续使用已加载模型。
@@ -50,6 +196,17 @@ namespace PositionDetect
             if (!ModelLoaded || string.IsNullOrWhiteSpace(filename))
             {
                 return false;
+            }
+
+            if (AutoReloadBlockedFromDisk)
+            {
+                return true;
+            }
+
+            // 已有待切换候选时由 AOI 帧入口统一整套切换，禁止按 mtime 半途热替换内存句柄。
+            if (HasPendingModel)
+            {
+                return true;
             }
 
             string fullPath = System.IO.Path.GetFullPath(filename);
@@ -95,6 +252,7 @@ namespace PositionDetect
                 ModelLoaded = true;
                 LoadedModelPath = loadedModelPath;
                 LoadedModelWriteTimeUtc = loadedModelWriteTimeUtc;
+                AutoReloadBlockedFromDisk = false;
                 ClearShapeModelHandle(previousModelId);
                 return true;
             }
@@ -111,6 +269,7 @@ namespace PositionDetect
         /// </summary>
         public void ReleaseModel()
         {
+            DiscardPendingModel();
             ClearModel();
         }
 
@@ -125,6 +284,7 @@ namespace PositionDetect
             ModelLoaded = false;
             LoadedModelPath = string.Empty;
             LoadedModelWriteTimeUtc = DateTime.MinValue;
+            AutoReloadBlockedFromDisk = false;
         }
 
         /// <summary>
@@ -367,6 +527,7 @@ namespace PositionDetect
                 {
                     return new Result() { IsSuccess = false, ErrorInfo = "形状模型未加载", ElapsedMs = stopwatch.ElapsedMilliseconds };
                 }
+
 
                 HOperatorSet.GetImageSize(image, out width, out height);
 

@@ -81,6 +81,63 @@ namespace BusbarCompressionSystem.ViewModel
             //}
         }
 
+        /// <summary>
+        /// 绘制交互、预览、发布与相机队列的最小结构化日志。
+        /// 统一落盘到“日志\交互治理\yyyyMMdd.txt”，字段包含时间、类别、动作、阶段、工具、耗时、详情与异常。
+        /// 禁止在 MouseMove 逐点调用，避免日志本身成为卡顿源。
+        /// </summary>
+        internal void WriteInteractionLog(string category, string action, string stage, string details, long? elapsedMs = null, Exception ex = null)
+        {
+            try
+            {
+                string toolIdentity = "Unknown";
+                try
+                {
+                    var tool = DataModel?.FaraVisionDataModel?.Processmodel?.tool;
+                    if (tool != null)
+                    {
+                        toolIdentity = $"Tool{tool.Index}({tool.Name})";
+                    }
+                }
+                catch
+                {
+                    // 工具上下文不可用时保留 Unknown，不影响日志落盘
+                }
+
+                string project = string.Empty;
+                try
+                {
+                    project = DataModel?.FaraVisionDataModel?.Settingmodel?.Name ?? string.Empty;
+                }
+                catch
+                {
+                    // 同上
+                }
+
+                string line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}]"
+                    + $"[类别={category}][动作={action}][阶段={stage}]"
+                    + $"[工程={project}][工具={toolIdentity}]"
+                    + (elapsedMs.HasValue ? $"[耗时Ms={elapsedMs.Value}]" : string.Empty)
+                    + $"[详情={details}]";
+                if (ex != null)
+                {
+                    line += $"[异常={ex.GetType().Name}: {ex.Message}]";
+                }
+
+                lock (writeLog_Locker)
+                {
+                    string directory = Path.Combine(Environment.CurrentDirectory, "日志", "交互治理");
+                    Directory.CreateDirectory(directory);
+                    File.AppendAllText(Path.Combine(directory, $"{DateTime.Now:yyyyMMdd}.txt"),
+                        line + Environment.NewLine, Encoding.UTF8);
+                }
+            }
+            catch
+            {
+                // 诊断日志失败不得影响现场操作
+            }
+        }
+
         #region 尺寸测量日志（结果 + 诊断）
         /// <summary>
         /// 尺寸测量日志统一入口：在同一把锁内写入两份文件（结果日志 + 诊断日志）。

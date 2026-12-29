@@ -105,12 +105,13 @@ namespace BusbarCompressionSystem.ViewModel
         }
 
         /// <summary>
-        /// 在 AOI 执行或照片测试前确认模板模型已加载，避免重启软件后 XML 已恢复但 .shm 仍未读入内存。
-        /// 当磁盘 .shm 比内存模型更新时会自动重载；文件缺失且内存中已有同路径模型时，当前进程继续使用已加载句柄。手动重载可跳过文件时间判断，读取失败时由 ShapeMatch 保留原模型句柄。
+        /// 在 AOI 执行或照片测试前确认模板模型已加载。
+        /// 与发布口径统一：已登记发布候选时由 AOI 帧入口统一切换（下一帧生效），此处不抢先热替换；
+        /// 发布回退不完全时会锁定磁盘自动加载，失败版本绝不偷跑上线。外部磁盘模型变更仍按 mtime 下一帧加载。
         /// </summary>
         /// <param name="tool">模板匹配或模板定位工具。</param>
         /// <param name="eventKind">追溯事件类型，如执行前加载、照片测试加载。</param>
-        /// <param name="forceReload">true 时直接读取当前工程的 .shm，用于模型保存后和操作员手动重载；false 时沿用文件时间一致的内存模型。</param>
+        /// <param name="forceReload">true 时跳过文件时间判断手动重载；false 时沿用内存模型与自动加载锁门禁。</param>
         /// <returns>true 表示可进入模板匹配算子；false 表示模型文件缺失或读取失败。</returns>
         internal bool EnsureShapeModelLoaded(ToolModel tool, string eventKind, bool forceReload = false)
         {
@@ -119,10 +120,27 @@ namespace BusbarCompressionSystem.ViewModel
                 return true;
             }
 
+            if (tool.ShapeMatch == null)
+            {
+                tool.ShapeMatch = new PositionDetect.ShapeMatch();
+            }
+
             string shmfilename = GetShapeModelPath(tool);
             try
             {
-                if (!forceReload && tool.ShapeMatch != null && tool.ShapeMatch.IsModelFileCurrent(shmfilename))
+                if (!forceReload && tool.ShapeMatch.HasPendingModel)
+                {
+                    // 候选由 AOI 帧入口 ApplyPendingAoiPublishedModels 整套切换；这里保留当前内存状态。
+                    return tool.ShapeMatch.ModelLoaded;
+                }
+
+                if (!forceReload && tool.ShapeMatch.AutoReloadBlockedFromDisk)
+                {
+                    WriteTemplateMatchTraceLog(eventKind, tool, shmfilename, "自动加载已锁定（防止失败版上线），保留内存模型");
+                    return tool.ShapeMatch.ModelLoaded;
+                }
+
+                if (!forceReload && tool.ShapeMatch.IsModelFileCurrent(shmfilename))
                 {
                     return true;
                 }
@@ -489,52 +507,366 @@ namespace BusbarCompressionSystem.ViewModel
             return tool;
         }
 
+        /// <summary>
+        /// 读取当前显示图上单个像素的颜色（MouseMove 节流调用）。
+        /// 不再按整图宽高分配字节数组并 CopyPixels 全图；只复制 1×1 像素并逐轴校验边界，
+        /// 越界、非 24/32 位格式或图像为空时直接返回 null，由界面保持旧颜色值。
+        /// </summary>
         public KColor GetPixelData(int X, int Y)
+        {
+            return GetPixelData(X, Y, DataModel.FaraVisionDataModel.Processmodel.ShowBitmapSource);
+        }
+
+        /// <summary>在指定图像源上读取单像素颜色（供草稿画布按草稿当前图取色，不读全局旧图）。</summary>
+        public KColor GetPixelData(int X, int Y, BitmapSource source)
         {
             try
             {
-                int w = DataModel.FaraVisionDataModel.Processmodel.ShowBitmapSource.PixelWidth;
-                int h = DataModel.FaraVisionDataModel.Processmodel.ShowBitmapSource.PixelHeight;
-                int stride = (w * DataModel.FaraVisionDataModel.Processmodel.ShowBitmapSource.Format.BitsPerPixel + 7) / 8;
+                if (source == null || X < 0 || Y < 0 || X >= source.PixelWidth || Y >= source.PixelHeight)
+                {
+                    return null;
+                }
 
-                byte[] pixels = new byte[h * stride];
-                DataModel.FaraVisionDataModel.Processmodel.ShowBitmapSource.CopyPixels(pixels, stride, 0);
+                int bitsPerPixel = source.Format.BitsPerPixel;
+                if (bitsPerPixel != 24 && bitsPerPixel != 32)
+                {
+                    return null;
+                }
 
-                int pixelindex = Y * stride + X * (DataModel.FaraVisionDataModel.Processmodel.ShowBitmapSource.Format.BitsPerPixel / 8);
-                byte r = pixels[pixelindex + 2];
-                byte g = pixels[pixelindex + 1];
-                byte b = pixels[pixelindex + 0];
+                int bytesPerPixel = bitsPerPixel / 8;
+                byte[] pixel = new byte[bytesPerPixel];
+                source.CopyPixels(new System.Windows.Int32Rect(X, Y, 1, 1), pixel, bytesPerPixel, 0);
+                return new KColor() { R = pixel[2], G = pixel[1], B = pixel[0] };
+            }
+            catch
+            {
+                return null;
+            }
+        }
 
-                return new KColor() { R = r, G = g, B = b };
-            }catch {  return null; }
+        /// <summary>校验 HALCON 图像句柄非空且非 XML 往返产生的 UNDEF 空壳。</summary>
+        internal static bool IsValidHalconImage(HObject image)
+        {
+            if (image == null)
+            {
+                return false;
+            }
+            HTuple w = null, h = null;
+            try
+            {
+                HOperatorSet.GetImageSize(image, out w, out h);
+                return w != null && h != null && w.I > 0 && h.I > 0;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                w?.Dispose();
+                h?.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// 将 HALCON 图像转换为独立、已 Freeze 的 WPF BitmapSource。
+        /// makeThumbnail=true 时生成主界面卡片缩略尺寸，false 时生成原图像素尺寸供草稿画布 1:1 叠加 ROI。
+        /// 转换失败返回 null，不抛出未处理异常。
+        /// </summary>
+        internal BitmapSource CreateFrozenBitmapSourceFromImage(HObject image, bool makeThumbnail)
+        {
+            if (!IsValidHalconImage(image))
+            {
+                return null;
+            }
+            HObject reducedImage = null;
+            Bitmap bitmap = null;
+            try
+            {
+                HObject sourceImage = image;
+                if (makeThumbnail)
+                {
+                    reducedImage = GetReducedImage(
+                        DataModel.FaraVisionDataModel.Settingmodel.ImageSize,
+                        DataModel.FaraVisionDataModel.Settingmodel.ImageSize,
+                        image);
+                    sourceImage = reducedImage ?? image;
+                }
+
+                Hobject2Bitmap.HobjectToBitmap24(sourceImage, out bitmap);
+                if (bitmap == null)
+                {
+                    return null;
+                }
+
+                IntPtr hBitmap = bitmap.GetHbitmap();
+                try
+                {
+                    BitmapSource bs = Imaging.CreateBitmapSourceFromHBitmap(
+                        hBitmap, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+                    if (bs != null && bs.CanFreeze)
+                    {
+                        bs.Freeze();
+                    }
+                    return bs;
+                }
+                finally
+                {
+                    DeleteObject(hBitmap);
+                }
+            }
+            catch (Exception ex)
+            {
+                writeLog($"[位图转换] HALCON 图像转 BitmapSource 失败：{ex.Message}", true);
+                return null;
+            }
+            finally
+            {
+                bitmap?.Dispose();
+                reducedImage?.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// 草稿允许提交的配置属性显式白名单。
+        /// 明确包含无 [XmlElement] 标签但默认序列化进 XML 的 OKCMD/NG1CMD/NG2CMD；
+        /// 明确排除 Actual*/Delta*/Last*/ToolStatus/BarcodeStr 等在线运行结果字段。
+        /// </summary>
+        private static readonly string[] DraftConfigPropertyNames =
+        {
+            "TestMode", "ExposureTime", "ProductPositionNO", "CameraIndex", "Index", "Command", "Name",
+            "BarCodeROI", "ToolSoftInteractionDelayMs", "FinishedCode", "MPMode", "SendBarcode",
+            "ModelFileName", "TemplateFeatures", "TemplateFeatureImageWidth", "TemplateFeatureImageHeight",
+            "MinScore", "CandidateMinScore", "K", "InitX", "InitY", "AllowAngleDelta", "SendStatus",
+            "Allow_X_Delta", "Allow_Y_Delta", "PositionROI",
+            "ReferenceMatchRow", "ReferenceMatchCol", "ReferenceMatchAngleDeg", "ReferencePoseConfigured",
+            "EnableFollowCorrectionForCommand",
+            "DimensionROI", "MinDimension", "MaxDimension", "GrayMode", "RedChannelEnabled",
+            "GreenChannelEnabled", "BlueChannelEnabled",
+            "MinGray", "MaxGray", "MinRed", "MaxRed", "MinGreen", "MaxGreen", "MaxBlue", "MinAreaFilter", "MaxAreaFilter",
+            "MeasureType", "MeasureObject1ROI", "MeasureObject2ROI",
+            "DimensionLineMetrologyParameterVersion", "DimensionLine1MetrologyParameters", "DimensionLine2MetrologyParameters",
+            "DimensionCircleMetrologyParameterVersion", "DimensionCircle1MetrologyParameters", "DimensionCircle2MetrologyParameters",
+            "DimensionFixedCompensationMm", "MinMeasureValue", "MaxMeasureValue", "DimensionK",
+            "CalibrationRealSize", "CalibrationPixelSize",
+            "CaliperLength", "CaliperWidth", "CaliperAngle", "EdgeThreshold", "EdgePolarity", "SubPixelAccuracy", "EdgeSelection",
+            "MetrologyTolerance", "MetrologyNumMeasures", "MetrologyMeasureSigma", "MetrologyMeasureThreshold",
+            "MetrologyMeasureTransition", "MetrologyMeasureSelect", "MetrologyMinScore", "MetrologyMeasureLength1", "MetrologyMeasureLength2",
+            "LineDistanceExtendRatio", "ShowMetrologyDebugInfo",
+            "LineDetectROI", "LineDetectAllowAngleDelta", "LineDetectMinEdgeHitRatio", "ExpectLinePresent", "LineDetectAbsentMaxEdgePoints",
+            "OKCMD", "NG1CMD", "NG2CMD", "CurrentBitmapFileName"
+        };
+
+        /// <summary>返回草稿配置白名单属性名（只读副本），供脏检查基线与回归测试共用同一口径。</summary>
+        public static string[] GetDraftConfigPropertyNames()
+        {
+            return (string[])DraftConfigPropertyNames.Clone();
+        }
+
+        /// <summary>深拷贝单个配置属性值：ROI、Metrology 参数、特征列表均生成独立新对象，绝不共享引用。</summary>
+        internal static object DeepCloneConfigValue(object value, Type propertyType)
+        {
+            if (value == null)
+            {
+                return null;
+            }
+            if (propertyType == typeof(string) || propertyType.IsValueType)
+            {
+                return value;
+            }
+            if (value is ROI roi)
+            {
+                return CloneRoiValue(roi);
+            }
+            if (value is List<PositionDetect.TemplateFeatureDefinition> features)
+            {
+                return features.Where(f => f != null).Select(f => f.Clone()).ToList();
+            }
+
+            var serializer = new XmlSerializer(value.GetType());
+            using (var ms = new MemoryStream())
+            {
+                serializer.Serialize(ms, value);
+                ms.Position = 0;
+                return serializer.Deserialize(ms);
+            }
+        }
+
+        private static ROI CloneRoiValue(ROI roi)
+        {
+            if (roi == null)
+            {
+                return null;
+            }
+            return new ROI
+            {
+                Type = roi.Type,
+                Row1 = roi.Row1,
+                Row2 = roi.Row2,
+                Col1 = roi.Col1,
+                Col2 = roi.Col2,
+                CircleCenterRow = roi.CircleCenterRow,
+                CircleCenterCol = roi.CircleCenterCol,
+                CircleRadius = roi.CircleRadius
+            };
+        }
+
+        /// <summary>
+        /// 为工具设置窗口创建独立的 ToolModel 草稿快照；草稿修改不进入在线 AOI 运行态。
+        /// XML 反序列化出的 UNDEF Image 壳会被清理并按需 CopyImage，位图引用保留。
+        /// </summary>
+        internal ToolModel CreateToolSnapshotCopy(ToolModel tool)
+        {
+            if (tool == null)
+            {
+                return null;
+            }
+            ToolModel draft = CloneToolModelSnapshot(tool);
+            if (draft == null)
+            {
+                return null;
+            }
+
+            try
+            {
+                draft.ShapeMatch?.ReleaseModel();
+                draft.ShapeMatch = new PositionDetect.ShapeMatch();
+                draft.Image = null;
+                if (IsValidHalconImage(tool.Image))
+                {
+                    HOperatorSet.CopyImage(tool.Image, out draft.Image);
+                }
+
+                draft.BitmapSource = tool.BitmapSource;
+                draft.CurrentBitmapSource = tool.CurrentBitmapSource;
+                return draft;
+            }
+            catch (Exception ex)
+            {
+                draft.Image?.Dispose();
+                draft.Image = null;
+                draft.ShapeMatch?.ReleaseModel();
+                writeLog($"[草稿快照] Tool{tool.Index} 运行对象复制失败：{ex.Message}", true);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 将草稿配置字段深拷贝提交到目标工具；不共享任何 ROI/列表引用，不覆盖在线运行结果字段。
+        /// 采用先在局部生成全部深拷贝再一次性赋值的阶段式写法，任一深拷贝失败时目标对象零改动。
+        /// </summary>
+        internal bool CommitDraftToolToLive(ToolModel draft, ToolModel live)
+        {
+            return CommitDraftToolToLive(draft, live, true);
+        }
+
+        internal bool CommitDraftToolToLive(ToolModel draft, ToolModel live, bool includeImageAndBitmaps)
+        {
+            if (draft == null || live == null)
+            {
+                return false;
+            }
+
+            HObject copiedImage = null;
+            try
+            {
+                // 第一阶段：在局部完成全部深拷贝和图像复制，不触碰目标对象。
+                var assignments = new List<KeyValuePair<PropertyInfo, object>>();
+                foreach (string name in DraftConfigPropertyNames)
+                {
+                    var property = typeof(ToolModel).GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
+                    if (property == null || !property.CanRead || !property.CanWrite)
+                    {
+                        throw new InvalidOperationException($"配置字段 {name} 不存在或不可写");
+                    }
+                    object cloned = DeepCloneConfigValue(property.GetValue(draft, null), property.PropertyType);
+                    assignments.Add(new KeyValuePair<PropertyInfo, object>(property, cloned));
+                }
+
+                if (includeImageAndBitmaps && IsValidHalconImage(draft.Image))
+                {
+                    HOperatorSet.CopyImage(draft.Image, out copiedImage);
+                }
+
+                // 第二阶段：全部副本就绪后统一写入目标对象。
+                foreach (var pair in assignments)
+                {
+                    pair.Key.SetValue(live, pair.Value, null);
+                }
+
+                if (includeImageAndBitmaps)
+                {
+                    if (copiedImage != null)
+                    {
+                        HObject oldImage = live.Image;
+                        live.Image = copiedImage;
+                        copiedImage = null;
+                        if (oldImage != null && !ReferenceEquals(oldImage, live.Image))
+                        {
+                            try { oldImage?.Dispose(); } catch { }
+                        }
+                    }
+                    if (draft.CurrentBitmapSource != null)
+                    {
+                        live.CurrentBitmapSource = draft.CurrentBitmapSource;
+                    }
+                    if (draft.BitmapSource != null)
+                    {
+                        live.BitmapSource = draft.BitmapSource;
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                writeLog($"[草稿提交] Tool{live.Index} 失败：{ex}", true);
+                return false;
+            }
+            finally
+            {
+                copiedImage?.Dispose();
+            }
         }
 
 
 
         /// <summary>
-        /// 保存当前 AOI 工程的工具 XML，并在授权会话内按参数差异审计口径记录变更。
-        /// 工具 XML 采用临时文件校验和正式文件原子替换；保存成功后按工程名维护一份完整快照供人工恢复。
-        /// 工程加载存在无法读取的工具时返回失败，保留现场工程文件和参数审计上下文。
+        /// 保存当前 AOI 工程全部工具 XML：先在内存序列化并反序列化校验全部候选 XML，
+        /// 再写入同目录临时文件，全部成功后统一替换正式文件，并按工程名同步快照；任一失败整套回退，正式文件保持上一版。
+        /// 参数审计与审计基线只在文件和快照全部成功后记录。
         /// </summary>
-        /// <returns>全部工具 XML 保存完成返回 <c>true</c>；目录、序列化、文件替换或审计流程抛出异常时返回 <c>false</c>。</returns>
         public bool SavePrjXmls()
         {
+            return SavePrjXmls(null, null, out _);
+        }
+
+        /// <summary>
+        /// 工程保存事务入口：支持随工程 XML 一起成套替换附加文件（如 ToolN.jpg）以及当前草稿候选工具覆盖。
+        /// 候选覆盖只在文件提交成功后由调用方写入在线内存，因此保存失败时在线内存与草稿均无需回滚。
+        /// </summary>
+        internal bool SavePrjXmls(
+            IList<BusbarCompressionSystem.Utils.AtomicFileSetItem> extraItems,
+            ToolModel candidateToolOverride,
+            out string errorMessage)
+        {
+            errorMessage = string.Empty;
+            bool allOriginalRestored = true;
             try
             {
                 if (_aoiProjectLoadFailed)
                 {
-                    writeLog("[AOI工程保存] AOI工程加载或工具文件操作存在失败，当前工程完整性未确认，已跳过保存以保留现场工程文件", true);
+                    errorMessage = "AOI工程加载存在失败，工程完整性保护已开启，已跳过保存";
+                    writeLog($"[AOI工程保存] {errorMessage}", true);
                     return false;
                 }
 
                 if (_faraVisionSettingConfigLoadFailed)
                 {
-                    writeLog("[AOI工程保存] 视觉配置数据加载失败，工程目录和工程名称不适合作为保存依据，已跳过工程保存", true);
+                    errorMessage = "视觉配置数据加载失败，工程保存保护已开启，已跳过保存";
+                    writeLog($"[AOI工程保存] {errorMessage}", true);
                     return false;
                 }
 
-                // ==================== 动态密码审计（P1）：保存工程时上报参数差异 ====================
-                // 仅在“动态密码验证通过且已开启编辑权限”时，记录本次保存涉及的参数变化（old/new）
                 bool shouldReport = CanReportDynamicPasswordAudit(
                     out string authorizerName,
                     out string authorizerNo,
@@ -543,7 +875,6 @@ namespace BusbarCompressionSystem.ViewModel
                     out int periodMinutes,
                     out string requestedReceivers);
 
-                // 快照模式：oldTool 来自“打开编辑界面时的工具快照”，避免依赖磁盘旧xml并减少运行时噪声
                 int editingIndex = DataModel.FaraVisionDataModel.Processmodel.EditingToolIndex;
                 ToolModel oldTool = DataModel.FaraVisionDataModel.Processmodel.EditingToolSnapshot;
                 ToolModel newTool = null;
@@ -555,7 +886,9 @@ namespace BusbarCompressionSystem.ViewModel
                     && editingIndex < DataModel.FaraVisionDataModel.Processmodel.Tools.Count)
                 {
                     toolFileIndex = editingIndex + 1;
-                    newTool = DataModel.FaraVisionDataModel.Processmodel.Tools[editingIndex];
+                    newTool = candidateToolOverride != null && candidateToolOverride.Index == toolFileIndex
+                        ? candidateToolOverride
+                        : DataModel.FaraVisionDataModel.Processmodel.Tools[editingIndex];
                 }
 
                 string prjDir = GetCurrentProjectDirectory();
@@ -564,46 +897,98 @@ namespace BusbarCompressionSystem.ViewModel
                     Directory.CreateDirectory(prjDir);
                 }
 
-                for (int i = 0; i < DataModel.FaraVisionDataModel.Processmodel.Tools.Count; i++)
+                var items = new List<BusbarCompressionSystem.Utils.AtomicFileSetItem>();
+                var tools = DataModel.FaraVisionDataModel.Processmodel.Tools;
+                for (int i = 0; i < tools.Count; i++)
                 {
-                    SavePrjXml(DataModel.FaraVisionDataModel.Processmodel.Tools[i], i + 1);
+                    ToolModel sourceTool = candidateToolOverride != null && candidateToolOverride.Index == i + 1
+                        ? candidateToolOverride
+                        : tools[i];
+                    byte[] xmlBytes = BuildToolXmlBytes(sourceTool, i + 1);
+                    items.Add(new BusbarCompressionSystem.Utils.AtomicFileSetItem
+                    {
+                        TargetPath = Path.Combine(prjDir, $"Tool{i + 1}.xml"),
+                        SourceBytes = xmlBytes
+                    });
                 }
 
-                DeleteExtraPrjXmls(prjDir, DataModel.FaraVisionDataModel.Processmodel.Tools.Count);
-
-                if (shouldReport && toolFileIndex > 0 && newTool != null && oldTool != null)
+                // 超出当前工具数量的旧 XML 也在同一事务内删除，失败时一并恢复。
+                foreach (string file in Directory.GetFiles(prjDir, "Tool*.xml"))
                 {
-                    ReportToolParameterDiff(
-                        oldTool,
-                        newTool,
-                        toolFileIndex,
-                        DataModel.FaraVisionDataModel.Settingmodel.Name,
-                        authorizerName,
-                        authorizerNo,
-                        auditReason,
-                        privilegeLevel,
-                        periodMinutes,
-                        requestedReceivers);
-
+                    string name = Path.GetFileNameWithoutExtension(file);
+                    string indexText = name != null && name.StartsWith("Tool", StringComparison.OrdinalIgnoreCase)
+                        ? name.Substring(4)
+                        : string.Empty;
+                    if (int.TryParse(indexText, out int extraIndex) && extraIndex > tools.Count)
+                    {
+                        items.Add(new BusbarCompressionSystem.Utils.AtomicFileSetItem
+                        {
+                            TargetPath = file,
+                            DeleteTarget = true
+                        });
+                    }
                 }
 
-                if (!BackupCurrentAoiProjectFilesAfterSave())
+                if (extraItems != null)
                 {
-                    writeLog("[AOI工程保存] 工程快照未确认，已拒绝报告保存成功", true);
+                    items.AddRange(extraItems);
+                }
+
+                string postVerifyError = string.Empty;
+                bool saved = BusbarCompressionSystem.Utils.AtomicFileSet.TryCommit(
+                    items,
+                    () =>
+                    {
+                        if (!BackupCurrentAoiProjectFilesAfterSave())
+                        {
+                            postVerifyError = "工程快照备份未确认";
+                            return false;
+                        }
+                        return true;
+                    },
+                    message => writeLog(message),
+                    out string commitError,
+                    out allOriginalRestored);
+
+                if (!saved)
+                {
+                    errorMessage = string.IsNullOrWhiteSpace(postVerifyError)
+                        ? commitError
+                        : $"{postVerifyError}；{commitError}";
+                    writeLog($"[AOI工程保存] 保存失败：{errorMessage}", true);
                     return false;
                 }
 
+                // 文件与快照均已确认后才上报参数审计，避免“提示保存失败但已报审计/已写半套文件”。
                 if (shouldReport && toolFileIndex > 0 && newTool != null && oldTool != null)
                 {
-                    // 工程 XML 和完整快照都成功后更新审计基线，避免备份失败时吞掉下一次重试的参数差异
-                    DataModel.FaraVisionDataModel.Processmodel.EditingToolSnapshot = CloneToolModelSnapshot(newTool);
-                    DataModel.FaraVisionDataModel.Processmodel.EditingToolSnapshotTime = DateTime.Now;
+                    try
+                    {
+                        ReportToolParameterDiff(
+                            oldTool,
+                            newTool,
+                            toolFileIndex,
+                            DataModel.FaraVisionDataModel.Settingmodel.Name,
+                            authorizerName,
+                            authorizerNo,
+                            auditReason,
+                            privilegeLevel,
+                            periodMinutes,
+                            requestedReceivers);
+                        DataModel.FaraVisionDataModel.Processmodel.EditingToolSnapshot = CloneToolModelSnapshot(newTool);
+                        DataModel.FaraVisionDataModel.Processmodel.EditingToolSnapshotTime = DateTime.Now;
+                    }
+                    catch (Exception auditEx)
+                    {
+                        writeLog($"[AOI工程保存] 参数差异审计记录异常（工程文件已保存成功）：{auditEx.Message}", true);
+                    }
                 }
                 return true;
             }
             catch (Exception ex)
             {
-                writeLog($"[AOI工程保存] 工具配置保存失败：{ex.Message}", true);
+                errorMessage = ex.Message;
+                writeLog($"[AOI工程保存] 工具配置保存失败：{ex}", true);
                 return false;
             }
         }
@@ -644,28 +1029,6 @@ namespace BusbarCompressionSystem.ViewModel
             return ConfigXmlSaveHelper.BackupProjectFilesIfChanged(projectDir, backupRoot, categoryName, message => writeLog(message));
         }
 
-        /// <summary>
-        /// 清理当前工具数量之外的旧 Tool XML。
-        /// 清理动作位于全部工具 XML 成功替换之后；保存失败时不会提前删除旧工具文件，便于现场继续使用上一次完整配置。
-        /// </summary>
-        /// <param name="prjDir">当前 AOI 工程目录。</param>
-        /// <param name="toolCount">当前工程内有效工具数量。</param>
-        private void DeleteExtraPrjXmls(string prjDir, int toolCount)
-        {
-            foreach (string file in Directory.GetFiles(prjDir, "Tool*.xml"))
-            {
-                string name = Path.GetFileNameWithoutExtension(file);
-                string indexText = name != null && name.StartsWith("Tool", StringComparison.OrdinalIgnoreCase)
-                    ? name.Substring(4)
-                    : string.Empty;
-
-                if (int.TryParse(indexText, out int index) && index > toolCount)
-                {
-                    File.Delete(file);
-                }
-            }
-        }
-
         private bool CanReportDynamicPasswordAudit(
             out string authorizerName,
             out string authorizerNo,
@@ -686,7 +1049,7 @@ namespace BusbarCompressionSystem.ViewModel
                 && !string.IsNullOrWhiteSpace(authorizerNo);
         }
 
-        private ToolModel CloneToolModelSnapshot(ToolModel tool)
+        internal ToolModel CloneToolModelSnapshot(ToolModel tool)
         {
             try
             {
@@ -700,7 +1063,14 @@ namespace BusbarCompressionSystem.ViewModel
                 {
                     serializer.Serialize(ms, tool);
                     ms.Position = 0;
-                    return serializer.Deserialize(ms) as ToolModel;
+                    ToolModel clone = serializer.Deserialize(ms) as ToolModel;
+                    // XML 会把 <Image /> 反序列化成 UNDEF 空壳 HObject，必须释放并置空，避免后续 CopyImage 报 4056。
+                    if (clone != null)
+                    {
+                        try { clone.Image?.Dispose(); } catch { }
+                        clone.Image = null;
+                    }
+                    return clone;
                 }
             }
             catch
@@ -1113,38 +1483,38 @@ namespace BusbarCompressionSystem.ViewModel
         }
 
         /// <summary>
-        /// 保存单个 AOI 工具 XML。
-        /// 文件先写入同目录临时文件并校验，再原子替换正式 Tool XML；保存成功后的单份工程快照承担整批人工恢复。
+        /// 在内存中生成已校验的 Tool XML 字节：深拷贝后规范化尺寸测量副本与兼容字段，不修改源工具内存字段。
+        /// XML 序列化方式与 ConfigXmlSaveHelper 完全一致（格式与节点名不变）。
         /// </summary>
-        /// <param name="td">当前工程内待持久化的工具模型，内容会写入对应的 Tool XML。</param>
-        /// <param name="index">工具文件序号；1 表示 <c>Tool1.xml</c>，与界面工具顺序一致。</param>
-        private void SavePrjXml(ToolModel td, int index)
+        internal byte[] BuildToolXmlBytes(ToolModel td, int index)
         {
+            if (td == null)
+            {
+                throw new InvalidOperationException($"Tool{index} 工具数据为空");
+            }
             if (IsShapeModelTool(td) && !td.TryValidateShapeMatchParameters(out string parameterError))
             {
                 throw new InvalidOperationException($"Tool{index} 模板匹配参数无效：{parameterError}");
             }
 
-            ToolModel persistedTool = td;
-            bool usesLineParameters = td != null && td.TestMode == TestModes.尺寸测量 &&
+            ToolModel persistedTool = CloneToolModelSnapshot(td);
+            if (persistedTool == null)
+            {
+                throw new InvalidOperationException($"Tool{index} 配置序列化副本创建失败");
+            }
+            persistedTool.Index = td.Index;
+
+            bool usesLineParameters = td.TestMode == TestModes.尺寸测量 &&
                                       (td.MeasureType == DimensionMeasureType.直线到直线 ||
                                        td.MeasureType == DimensionMeasureType.直线到圆心);
-            bool usesCircleParameters = td != null && td.TestMode == TestModes.尺寸测量 &&
+            bool usesCircleParameters = td.TestMode == TestModes.尺寸测量 &&
                                         (td.MeasureType == DimensionMeasureType.直线到圆心 ||
                                          td.MeasureType == DimensionMeasureType.圆心到圆心);
             if (usesLineParameters || usesCircleParameters)
             {
-                td.NormalizeDimensionLineMetrologyParametersForProjectLoad(out _);
-                td.NormalizeDimensionCircleMetrologyParametersForProjectLoad(out _);
-                persistedTool = CloneToolModelSnapshot(td);
-                if (persistedTool == null)
-                {
-                    throw new InvalidOperationException($"Tool{index} 尺寸测量参数副本创建失败");
-                }
-
-                // 落盘副本只回写主测量对象参数到历史共享字段：共享字段只有一组，
-                // 直线到圆心若同时回写直线与圆会互相覆盖，因此按类型择一，保证旧程序回退口径唯一。
-                // 当前内存工具保留双侧独立配置，参数审计只记录操作者实际编辑的字段。
+                // 只在落盘副本上规范化与镜像，不再顺手改写在线共享工具的 Metrology 字段。
+                persistedTool.NormalizeDimensionLineMetrologyParametersForProjectLoad(out _);
+                persistedTool.NormalizeDimensionCircleMetrologyParametersForProjectLoad(out _);
                 if (usesLineParameters)
                 {
                     persistedTool.MirrorDimensionLine1ParametersToLegacyFields();
@@ -1155,51 +1525,54 @@ namespace BusbarCompressionSystem.ViewModel
                 }
             }
 
-            string filename = $"{GetCurrentProjectDirectory()}\\Tool{index}.xml";
-            if (!SaveProjectXmlSafely(filename, persistedTool, _aoiProjectLoadFailed))
+            var serializer = new XmlSerializer(typeof(ToolModel));
+            using (var ms = new MemoryStream())
             {
-                throw new IOException($"Tool{index}.xml保存失败");
+                serializer.Serialize(ms, persistedTool);
+                byte[] bytes = ms.ToArray();
+                using (var verifyStream = new MemoryStream(bytes))
+                {
+                    var verifyTool = serializer.Deserialize(verifyStream) as ToolModel;
+                    if (verifyTool == null)
+                    {
+                        throw new InvalidOperationException($"Tool{index} 临时 XML 反序列化校验失败");
+                    }
+                    try { verifyTool.Image?.Dispose(); } catch { }
+                    verifyTool.Image = null;
+                }
+                return bytes;
             }
         }
 
         /// <summary>
-        /// 在模型发布事务中保存当前 Tool 的可编辑示教配方。
-        /// 已有 Tool XML 作为保存基线，只替换模板示教特征和示教图尺寸；设置页中的其他待保存参数继续沿用原有保存与审计流程。
-        /// 调用方随后发布同序号 .shm、重载在线句柄并同步工程快照，其他工具、检测流程和设备通信保持当前状态。
+        /// 构建模型发布的候选 Tool XML 字节（不落盘正式文件）：
+        /// 以磁盘现有 ToolN.xml 为基底（首次发布无 XML 时用在线工具副本），只套用调用方指定的模板模型套装字段。
+        /// 这样“发布不要求先保存工程”，其他未保存工程参数不会被发布顺带覆盖。
         /// </summary>
-        /// <param name="tool">模型设置窗口正在编辑的 ToolModel，必须仍属于当前工程且提供本次候选配方。</param>
-        /// <param name="errorMessage">工程保护、工具归属、现有 XML 读取或原子保存失败时返回可供状态栏和日志使用的原因。</param>
-        /// <returns>当前 Tool XML 的示教配方节点已保存并通过反序列化校验时返回 true。</returns>
-        internal bool TrySaveCurrentToolRecipeForModelPublish(ToolModel tool, out string errorMessage)
+        internal bool TryBuildModelPublishXmlBytes(
+            ToolModel liveTool,
+            Action<ToolModel> applyTemplateBundle,
+            out byte[] xmlBytes,
+            out string errorMessage)
         {
+            xmlBytes = null;
             errorMessage = string.Empty;
-            if (tool == null)
+            if (liveTool == null)
             {
-                errorMessage = "当前工具为空";
+                errorMessage = "当前在线工具为空";
                 return false;
             }
-
             if (_aoiProjectLoadFailed || _faraVisionSettingConfigLoadFailed)
             {
                 errorMessage = "当前 AOI 工程或视觉配置加载状态异常，工程保存保护已生效";
-                writeLog($"[模板示教配方保存] Tool{tool.Index} 跳过：{errorMessage}", true);
-                return false;
-            }
-
-            int toolListIndex = tool.Index - 1;
-            if (toolListIndex < 0
-                || toolListIndex >= DataModel.FaraVisionDataModel.Processmodel.Tools.Count
-                || !ReferenceEquals(DataModel.FaraVisionDataModel.Processmodel.Tools[toolListIndex], tool))
-            {
-                errorMessage = $"Tool{tool.Index} 与当前工程工具列表不一致";
-                writeLog($"[模板示教配方保存] {errorMessage}", true);
+                writeLog($"[模板发布] Tool{liveTool.Index} 跳过：{errorMessage}", true);
                 return false;
             }
 
             try
             {
-                string filename = Path.Combine(GetCurrentProjectDirectory(), $"Tool{tool.Index}.xml");
-                ToolModel persistedTool;
+                string filename = Path.Combine(GetCurrentProjectDirectory(), $"Tool{liveTool.Index}.xml");
+                ToolModel candidate;
                 if (File.Exists(filename))
                 {
                     ConfigLoadResult<ToolModel> loadResult = ConfigXmlSaveHelper.TryLoad<ToolModel>(
@@ -1208,45 +1581,31 @@ namespace BusbarCompressionSystem.ViewModel
                         message => writeLog(message));
                     if (loadResult.LoadFailed || loadResult.Data == null)
                     {
-                        errorMessage = $"Tool{tool.Index}.xml 无法读取，配方节点保持原文件状态";
-                        writeLog($"[模板示教配方保存] {errorMessage}", true);
+                        errorMessage = $"Tool{liveTool.Index}.xml 现有文件无法读取，拒绝覆盖";
                         return false;
                     }
-
-                    persistedTool = loadResult.Data;
+                    candidate = loadResult.Data;
+                    try { candidate.Image?.Dispose(); } catch { }
+                    candidate.Image = null;
                 }
                 else
                 {
-                    persistedTool = CloneToolModelSnapshot(tool);
-                    if (persistedTool == null)
+                    candidate = CloneToolModelSnapshot(liveTool);
+                    if (candidate == null)
                     {
-                        errorMessage = $"Tool{tool.Index} 首次保存对象无法创建";
-                        writeLog($"[模板示教配方保存] {errorMessage}", true);
+                        errorMessage = $"Tool{liveTool.Index} 首次发布 XML 候选副本创建失败";
                         return false;
                     }
                 }
 
-                persistedTool.TemplateFeatures = (tool.TemplateFeatures ?? new List<PositionDetect.TemplateFeatureDefinition>())
-                    .Where(feature => feature != null)
-                    .Select(feature => feature.Clone())
-                    .ToList();
-                persistedTool.TemplateFeatureImageWidth = tool.TemplateFeatureImageWidth;
-                persistedTool.TemplateFeatureImageHeight = tool.TemplateFeatureImageHeight;
-
-                if (!SaveProjectXmlSafely(filename, persistedTool, _aoiProjectLoadFailed))
-                {
-                    errorMessage = $"Tool{tool.Index}.xml 原子保存失败";
-                    writeLog($"[模板示教配方保存] {errorMessage}", true);
-                    return false;
-                }
-
-                writeLog($"[模板示教配方保存] Tool{tool.Index} 配方节点已同步到工程 XML", false);
+                applyTemplateBundle?.Invoke(candidate);
+                candidate.Index = liveTool.Index;
+                xmlBytes = BuildToolXmlBytes(candidate, liveTool.Index);
                 return true;
             }
             catch (Exception ex)
             {
                 errorMessage = ex.Message;
-                writeLog($"[模板示教配方保存] Tool{tool.Index} 失败：{ex.Message}", true);
                 return false;
             }
         }
@@ -5380,5 +5739,367 @@ namespace BusbarCompressionSystem.ViewModel
             }
         }
 
+    }
+}
+
+namespace BusbarCompressionSystem.Utils
+{
+    using System;
+    using System.Collections.Generic;
+    using System.IO;
+    using System.Linq;
+
+    /// <summary>多文件原子替换事务中的一个目标项：替换内容或删除目标，二选一。</summary>
+    internal sealed class AtomicFileSetItem
+    {
+        public string TargetPath { get; set; }
+        public string SourceFilePath { get; set; }
+        public byte[] SourceBytes { get; set; }
+        public bool DeleteTarget { get; set; }
+
+        internal string StagedPath { get; set; }
+        internal string BackupPath { get; set; }
+        internal bool OriginalExists { get; set; }
+
+        internal void ResetRunState()
+        {
+            StagedPath = null;
+            BackupPath = null;
+            OriginalExists = false;
+        }
+    }
+
+    /// <summary>
+    /// 同目录临时文件暂存 + 备份集回退的多文件原子提交工具。
+    /// 所有源内容先写临时文件并逐字节校验、所有原文件先备份；任一替换、后置校验或快照步骤失败时，
+    /// 按备份恢复所有已变更正式文件并验证字节一致，绝不把“部分文件已写新”留在磁盘上冒充已回滚。
+    /// </summary>
+    internal static class AtomicFileSet
+    {
+        public static bool TryCommit(
+            IList<AtomicFileSetItem> inputItems,
+            Func<bool> postCommitVerify,
+            Action<string> log,
+            out string errorMessage,
+            out bool allOriginalRestored)
+        {
+            errorMessage = string.Empty;
+            allOriginalRestored = true;
+            string backupRoot = Path.Combine(
+                Path.GetTempPath(), "BusbarCompressionSystem", "TxBackup", Guid.NewGuid().ToString("N"));
+            var items = new List<AtomicFileSetItem>();
+
+            try
+            {
+                if (inputItems == null || inputItems.Count == 0)
+                {
+                    errorMessage = "原子事务文件列表为空";
+                    allOriginalRestored = true;
+                    return false;
+                }
+
+                var seenTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var sourceItem in inputItems)
+                {
+                    if (sourceItem == null || string.IsNullOrWhiteSpace(sourceItem.TargetPath))
+                    {
+                        errorMessage = "原子事务存在空目标路径";
+                        return false;
+                    }
+                    string fullTarget = Path.GetFullPath(sourceItem.TargetPath);
+                    if (!seenTargets.Add(fullTarget))
+                    {
+                        errorMessage = $"原子事务目标路径重复：{Path.GetFileName(fullTarget)}";
+                        return false;
+                    }
+
+                    items.Add(new AtomicFileSetItem
+                    {
+                        TargetPath = fullTarget,
+                        SourceFilePath = sourceItem.SourceFilePath,
+                        SourceBytes = sourceItem.SourceBytes,
+                        DeleteTarget = sourceItem.DeleteTarget
+                    });
+                }
+
+                Directory.CreateDirectory(backupRoot);
+
+                // 阶段 1：先备份全部现有正式文件，再写全部同目录暂存文件并校验内容。此阶段不动任何正式文件。
+                for (int i = 0; i < items.Count; i++)
+                {
+                    var item = items[i];
+                    string directory = Path.GetDirectoryName(item.TargetPath);
+                    if (!string.IsNullOrWhiteSpace(directory))
+                    {
+                        Directory.CreateDirectory(directory);
+                    }
+
+                    item.OriginalExists = File.Exists(item.TargetPath);
+                    if (item.OriginalExists)
+                    {
+                        item.BackupPath = Path.Combine(backupRoot, $"orig_{i:D4}.bak");
+                        File.Copy(item.TargetPath, item.BackupPath, false);
+                    }
+
+                    if (item.DeleteTarget)
+                    {
+                        continue;
+                    }
+
+                    item.StagedPath = item.TargetPath + "." + Guid.NewGuid().ToString("N") + ".stg";
+                    if (item.SourceBytes != null)
+                    {
+                        File.WriteAllBytes(item.StagedPath, item.SourceBytes);
+                        if (!FileEqualsBytes(item.StagedPath, item.SourceBytes))
+                        {
+                            throw new IOException($"暂存文件校验不一致：{Path.GetFileName(item.TargetPath)}");
+                        }
+                    }
+                    else if (!string.IsNullOrWhiteSpace(item.SourceFilePath))
+                    {
+                        if (!File.Exists(item.SourceFilePath))
+                        {
+                            throw new FileNotFoundException("候选暂存源文件不存在", item.SourceFilePath);
+                        }
+                        File.Copy(item.SourceFilePath, item.StagedPath, false);
+                        if (!FilesEqual(item.SourceFilePath, item.StagedPath))
+                        {
+                            throw new IOException($"暂存文件与源文件不一致：{Path.GetFileName(item.TargetPath)}");
+                        }
+                    }
+                    else
+                    {
+                        throw new InvalidOperationException($"未提供目标文件内容：{Path.GetFileName(item.TargetPath)}");
+                    }
+                }
+
+                // 阶段 2：统一替换正式文件。
+                string replaceFailure = null;
+                foreach (var item in items)
+                {
+                    try
+                    {
+                        if (item.DeleteTarget)
+                        {
+                            if (File.Exists(item.TargetPath))
+                            {
+                                File.Delete(item.TargetPath);
+                            }
+                        }
+                        else if (File.Exists(item.TargetPath))
+                        {
+                            File.Replace(item.StagedPath, item.TargetPath, null);
+                        }
+                        else
+                        {
+                            File.Move(item.StagedPath, item.TargetPath);
+                        }
+                        item.StagedPath = null;
+                    }
+                    catch (Exception ex)
+                    {
+                        replaceFailure = $"正式文件替换失败（{Path.GetFileName(item.TargetPath)}）：{ex.Message}";
+                        break;
+                    }
+                }
+
+                if (replaceFailure != null)
+                {
+                    allOriginalRestored = RollbackAll(items, log, out string rollbackDetail);
+                    errorMessage = replaceFailure + (allOriginalRestored
+                        ? "；全部正式文件已回退至上一版"
+                        : "；部分文件回退失败，需人工核对：" + rollbackDetail);
+                    log?.Invoke($"[原子事务] {errorMessage}");
+                    return false;
+                }
+
+                // 阶段 3：候选句柄预载、快照备份等提交后校验；失败同样整套回退。
+                if (postCommitVerify != null)
+                {
+                    bool verified = false;
+                    string verifyException = string.Empty;
+                    try
+                    {
+                        verified = postCommitVerify();
+                    }
+                    catch (Exception ex)
+                    {
+                        verifyException = ex.Message;
+                    }
+
+                    if (!verified)
+                    {
+                        string reason = string.IsNullOrWhiteSpace(verifyException)
+                            ? "提交后校验未通过"
+                            : $"提交后校验异常：{verifyException}";
+                        allOriginalRestored = RollbackAll(items, log, out string rollbackDetail);
+                        errorMessage = reason + (allOriginalRestored
+                            ? "；整套正式文件已回退至上一版"
+                            : "；部分文件回退失败，需人工核对：" + rollbackDetail);
+                        log?.Invoke($"[原子事务] {errorMessage}");
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                // 阶段 1（备份与暂存）只读取正式文件、只写 %TEMP% 备份和 .stg 暂存文件，绝不修改 TargetPath。
+                // 因此准备阶段异常直接清理临时文件即可，正式文件必然保持原状。
+                allOriginalRestored = true;
+                errorMessage = $"事务准备失败（正式文件未改动）：{ex.Message}";
+                log?.Invoke($"[原子事务] {errorMessage}");
+                return false;
+            }
+            finally
+            {
+                foreach (var item in items)
+                {
+                    TryDeleteFile(item.StagedPath);
+                }
+                try
+                {
+                    if (Directory.Exists(backupRoot))
+                    {
+                        Directory.Delete(backupRoot, true);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    log?.Invoke($"[原子事务] 临时备份目录清理失败（不影响正式文件）：{ex.Message}");
+                }
+            }
+        }
+
+        private static bool RollbackAll(List<AtomicFileSetItem> items, Action<string> log, out string rollbackDetail)
+        {
+            var failures = new List<string>();
+            foreach (var item in items.AsEnumerable().Reverse())
+            {
+                try
+                {
+                    if (item.OriginalExists)
+                    {
+                        if (item.BackupPath == null || !File.Exists(item.BackupPath))
+                        {
+                            failures.Add($"{Path.GetFileName(item.TargetPath)}(原备份缺失)");
+                            continue;
+                        }
+                        if (File.Exists(item.TargetPath) && FilesEqual(item.TargetPath, item.BackupPath))
+                        {
+                            continue;
+                        }
+
+                        string restoreTmp = item.TargetPath + "." + Guid.NewGuid().ToString("N") + ".rst";
+                        try
+                        {
+                            File.Copy(item.BackupPath, restoreTmp, true);
+                            try
+                            {
+                                if (File.Exists(item.TargetPath))
+                                {
+                                    File.Replace(restoreTmp, item.TargetPath, null);
+                                }
+                                else
+                                {
+                                    File.Move(restoreTmp, item.TargetPath);
+                                }
+                            }
+                            catch
+                            {
+                                File.Copy(item.BackupPath, item.TargetPath, true);
+                            }
+                        }
+                        finally
+                        {
+                            TryDeleteFile(restoreTmp);
+                        }
+
+                        if (!File.Exists(item.TargetPath) || !FilesEqual(item.TargetPath, item.BackupPath))
+                        {
+                            failures.Add($"{Path.GetFileName(item.TargetPath)}(恢复后校验不一致)");
+                        }
+                    }
+                    else if (File.Exists(item.TargetPath))
+                    {
+                        File.Delete(item.TargetPath);
+                        if (File.Exists(item.TargetPath))
+                        {
+                            failures.Add($"{Path.GetFileName(item.TargetPath)}(应删除但未删除)");
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    failures.Add($"{Path.GetFileName(item.TargetPath)}({ex.Message})");
+                }
+            }
+
+            rollbackDetail = string.Join("；", failures);
+            if (failures.Count > 0)
+            {
+                log?.Invoke($"[原子事务] 回退未完全成功：{rollbackDetail}");
+            }
+            return failures.Count == 0;
+        }
+
+        internal static bool FilesEqual(string firstPath, string secondPath)
+        {
+            if (!File.Exists(firstPath) || !File.Exists(secondPath))
+            {
+                return false;
+            }
+            var firstInfo = new FileInfo(firstPath);
+            var secondInfo = new FileInfo(secondPath);
+            if (firstInfo.Length != secondInfo.Length)
+            {
+                return false;
+            }
+
+            byte[] a = File.ReadAllBytes(firstPath);
+            byte[] b = File.ReadAllBytes(secondPath);
+            return ByteArraysEqual(a, b);
+        }
+
+        private static bool FileEqualsBytes(string filePath, byte[] expected)
+        {
+            if (!File.Exists(filePath) || expected == null)
+            {
+                return false;
+            }
+            return ByteArraysEqual(File.ReadAllBytes(filePath), expected);
+        }
+
+        private static bool ByteArraysEqual(byte[] a, byte[] b)
+        {
+            if (a == null || b == null || a.Length != b.Length)
+            {
+                return false;
+            }
+            for (int i = 0; i < a.Length; i++)
+            {
+                if (a[i] != b[i])
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static void TryDeleteFile(string path)
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+            catch
+            {
+                // 临时文件清理失败不影响事务结果
+            }
+        }
     }
 }

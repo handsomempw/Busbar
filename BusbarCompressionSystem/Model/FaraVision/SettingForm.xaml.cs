@@ -1,4 +1,4 @@
-﻿using BusbarCompressionSystem.Model.FaraVision.Tool;
+using BusbarCompressionSystem.Model.FaraVision.Tool;
 using BusbarCompressionSystem.ViewModel;
 using HalconDotNet;
 using Microsoft.Win32;
@@ -9,8 +9,10 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using System.Threading.Tasks;
+using System.Xml.Serialization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
@@ -40,16 +42,49 @@ namespace BusbarCompressionSystem.Model.FaraVision
         ViewModelLocator vml;
         ToolModel t = null;
 
+        /// <summary>主工程共享的工具对象：在线 AOI 只读取已确认版本，草稿未提交前不污染它。</summary>
+        private readonly ToolModel _liveTool;
+        /// <summary>本窗口独立的工具草稿；窗口打开期间一直存在，保存后仍保留且与在线不共享引用。</summary>
+        private readonly ToolModel _draftTool;
+        private bool _suppressClosePrompt;
+        private string _temporaryImagePath = string.Empty;
+        private string _originalImagePath = string.Empty;
+        private bool _draftImageDirty;
+        private bool _imageSizeMismatchPendingCheck;
+        private bool _permissionSessionEnded;
+        private bool _isClosed;
+        private System.Windows.Threading.DispatcherTimer _dirtyCheckTimer;
+        private Dictionary<string, string> _configBaseline = new Dictionary<string, string>(StringComparer.Ordinal);
 
-        bool selectbroi = false;
-        bool selectproi = false;
-        bool selectdroi = false;
-        bool selectmeasureobject1roi = false;
-        bool selectmeasureobject2roi = false;
-        bool selectlinedetectroi = false;
+        /// <summary>自动化验收注入点：生产环境为 null 时弹真实对话框/气泡。</summary>
+        public Func<string, string, MessageBoxButton, MessageBoxIcon, MessageBoxResult> DialogPromptHandler { get; set; }
+        public Action<string, string, MessageBoxIcon> NoticeHandler { get; set; }
+
+        /// <summary>当前画布唯一允许的 ROI 绘制目标；一次只允许一个，连点只认第一次。</summary>
+        private enum ActiveRoiTarget
+        {
+            None,
+            Barcode,
+            Position,
+            Dimension,
+            MeasureObject1,
+            MeasureObject2,
+            LineDetect
+        }
+
+        private ActiveRoiTarget _activeRoi = ActiveRoiTarget.None;
+        private bool selectbroi = false;
+        private bool selectproi = false;
+        private bool selectdroi = false;
+        private bool selectmeasureobject1roi = false;
+        private bool selectmeasureobject2roi = false;
+        private bool selectlinedetectroi = false;
+        private bool _isPointerCaptured;
+        private UIElement _captureTarget;
 
         // 线段ROI绘制状态（两次点击模式）
         private bool _lineDrawingInProgress = false;  // 是否正在绘制线段（已点击第一个点）
+        private bool _isFirstLineClick = true;  // 与圆形一致：第一击抬起不得提交或复位绘制态
         private System.Windows.Point _lineStartPoint;  // 线段起点
         private System.Windows.Threading.DispatcherTimer _metrologyPreviewTimer;  // Metrology参数变更防抖定时器
         
@@ -58,6 +93,10 @@ namespace BusbarCompressionSystem.Model.FaraVision
         private System.Windows.Point _circleCenter;  // 圆心位置
         private System.Windows.Shapes.Ellipse _previewCircle;  // 预览圆形控件
         private bool _isFirstCircleClick = true;  // 是否是第一次点击（记录圆心），用于区分MouseUp事件
+
+        // 鼠标取色节流：MouseMove 只更新坐标并降频取单像素，禁止逐点打日志
+        private DateTime _lastPixelProbeUtc;
+        private const int PixelProbeIntervalMs = 50;
 
         /// <summary>
         /// 只读查看模式：允许浏览参数与执行测试类操作，禁止写回 ToolModel、ROI 或模板图片。
@@ -80,8 +119,1014 @@ namespace BusbarCompressionSystem.Model.FaraVision
             _isReadOnly = isReadOnly;
             InitializeComponent();
             vml = this.FindResource("Locator") as ViewModelLocator;
-            t = (ToolModel)DataContext;
+
+            var tools = vml?.Main?.DataModel?.FaraVisionDataModel?.Processmodel?.Tools;
+            ToolModel contextTool = DataContext as ToolModel;
+            if (contextTool != null && tools != null && tools.Any(item => ReferenceEquals(item, contextTool)))
+            {
+                _liveTool = contextTool;
+            }
+            else
+            {
+                var pm = vml?.Main?.DataModel?.FaraVisionDataModel?.Processmodel;
+                if (pm?.tool != null && tools != null && tools.Any(item => ReferenceEquals(item, pm.tool)))
+                {
+                    _liveTool = pm.tool;
+                }
+                else if (tools != null && pm != null && pm.selectedindex >= 0 && pm.selectedindex < tools.Count)
+                {
+                    _liveTool = tools[pm.selectedindex];
+                }
+                else
+                {
+                    _liveTool = contextTool;
+                }
+            }
+
+            _draftTool = vml?.Main?.CreateToolSnapshotCopy(_liveTool);
+            if (_draftTool == null)
+            {
+                throw new InvalidOperationException("工具草稿或 HALCON 示教图副本创建失败，设置窗口未打开");
+            }
+
+            DataContext = _draftTool;
+            t = _draftTool;
+            _originalImagePath = System.IO.Path.Combine(
+                vml.Main.DataModel.FaraVisionDataModel.Settingmodel.Prjdir,
+                vml.Main.DataModel.FaraVisionDataModel.Settingmodel.Name,
+                $"Tool{_liveTool.Index}.jpg");
+
+            ApplyDraftDisplayImage(GetDraftOriginalBitmap());
+            AddHandler(TextBox.TextChangedEvent, new TextChangedEventHandler(OnAnyTextBoxTextChanged));
+            vml.Main.WriteInteractionLog("DRAFT", "ENTER", "打开工具设置", $"Tool{_liveTool?.Index}, 只读={_isReadOnly}");
         }
+
+        private void OnAnyTextBoxTextChanged(object sender, TextChangedEventArgs e)
+        {
+            if (_isClosed || _permissionSessionEnded || t == null)
+            {
+                return;
+            }
+            // OKCMD/NG1CMD/NG2CMD 使用 PropertyChanged 即时写入草稿；这里只刷新保存按钮与状态提示。
+            RefreshSaveAndDirtyStatus();
+        }
+
+        #region 草稿隔离、单一绘制状态与几何校验
+
+        private void FlushPendingTextBindings()
+        {
+            try
+            {
+                FlushTextBoxBindingsInElement(this);
+            }
+            catch (Exception ex)
+            {
+                LogDraftInteraction("BINDING_FLUSH", "异常", ex.Message);
+            }
+        }
+
+        private static void FlushTextBoxBindingsInElement(DependencyObject element)
+        {
+            if (element == null)
+            {
+                return;
+            }
+            // 只回写键盘焦点所在的 TextBox：非焦点 TextBox 在失焦时已完成 LostFocus 提交；
+            // 若对所有 TextBox 盲目 UpdateSource，会把 ROI 框选后尚未刷新通知的旧文本反向覆盖草稿 ROI/参数。
+            if (element is TextBox textBox && textBox.IsKeyboardFocused)
+            {
+                try
+                {
+                    BindingExpression binding = textBox.GetBindingExpression(TextBox.TextProperty);
+                    binding?.UpdateSource();
+                }
+                catch
+                {
+                    // 单个非法数值输入保留绑定错误，不影响其它输入框提交
+                }
+            }
+
+            int count = VisualTreeHelper.GetChildrenCount(element);
+            for (int i = 0; i < count; i++)
+            {
+                FlushTextBoxBindingsInElement(VisualTreeHelper.GetChild(element, i));
+            }
+        }
+
+        private static string SerializeConfigValue(object value)
+        {
+            if (value == null)
+            {
+                return "<null>";
+            }
+            Type type = value.GetType();
+            if (type == typeof(string))
+            {
+                return "S:" + (string)value;
+            }
+            if (type.IsValueType)
+            {
+                if (value is IFormattable formattable)
+                {
+                    return "V:" + formattable.ToString(null, System.Globalization.CultureInfo.InvariantCulture);
+                }
+                return "V:" + value.ToString();
+            }
+
+            var serializer = new XmlSerializer(type);
+            using (var ms = new MemoryStream())
+            {
+                serializer.Serialize(ms, value);
+                return "X:" + Convert.ToBase64String(ms.ToArray());
+            }
+        }
+
+        private static Dictionary<string, string> CaptureConfigBaseline(ToolModel tool)
+        {
+            var dict = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (tool == null)
+            {
+                return dict;
+            }
+            foreach (string name in MainViewModel.GetDraftConfigPropertyNames())
+            {
+                if (string.Equals(name, "CurrentBitmapFileName", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                var property = typeof(ToolModel).GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
+                if (property != null)
+                {
+                    dict[name] = SerializeConfigValue(property.GetValue(tool, null));
+                }
+            }
+            return dict;
+        }
+
+        private bool IsDraftDirty()
+        {
+            if (_draftImageDirty || !string.IsNullOrWhiteSpace(_temporaryImagePath))
+            {
+                return true;
+            }
+            if (_draftTool == null || _configBaseline == null || _configBaseline.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (var pair in _configBaseline)
+            {
+                var property = typeof(ToolModel).GetProperty(pair.Key, BindingFlags.Public | BindingFlags.Instance);
+                if (property == null)
+                {
+                    continue;
+                }
+                string current = SerializeConfigValue(property.GetValue(_draftTool, null));
+                if (!string.Equals(current, pair.Value, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public bool HasUnsavedDraftChanges
+        {
+            get { return IsDraftDirty(); }
+        }
+
+        internal bool HasDraftTeachingImageChange
+        {
+            get { return _draftImageDirty || !string.IsNullOrWhiteSpace(_temporaryImagePath); }
+        }
+
+        private void RefreshSaveAndDirtyStatus()
+        {
+            if (_isClosed || SaveDraftProjectButton == null)
+            {
+                return;
+            }
+            bool dirty = IsDraftDirty();
+            SaveDraftProjectButton.IsEnabled = EnsureEditable() && dirty;
+            UpdateDraftStatusText();
+        }
+
+        private void ShowNotice(string message, string title, MessageBoxIcon icon, int milliseconds = 6000)
+        {
+            if (NoticeHandler != null)
+            {
+                NoticeHandler(message, title, icon);
+                return;
+            }
+            NoticeBox.Show(message, title, icon, true, milliseconds);
+        }
+
+        private MessageBoxResult AskDialog(string message, string title, MessageBoxButton buttons, MessageBoxIcon icon)
+        {
+            if (DialogPromptHandler != null)
+            {
+                return DialogPromptHandler(message, title, buttons, icon);
+            }
+            return buttons == MessageBoxButton.OK
+                ? MessageBoxX.Show(message, title, buttons, icon)
+                : MessageBoxX.Show(message, title, buttons, icon, DefaultButton.NoCancel);
+        }
+
+        private BitmapSource GetDraftOriginalBitmap()
+        {
+            BitmapSource bs = vml?.Main?.CreateFrozenBitmapSourceFromImage(t?.Image, false);
+            return bs ?? t?.BitmapSource ?? t?.CurrentBitmapSource;
+        }
+
+        private BitmapSource GetDraftCanvasBitmapSource()
+        {
+            return (show_image_ctr?.Source as BitmapSource)
+                ?? (t?.BitmapSource as BitmapSource)
+                ?? (t?.CurrentBitmapSource as BitmapSource);
+        }
+
+        /// <summary>把草稿原图与容器统一设为原图像素尺寸，保证 1px ROI 坐标对应 1 图像像素，并立即刷新显示。</summary>
+        private void ApplyDraftDisplayImage(BitmapSource bitmap)
+        {
+            if (bitmap == null)
+            {
+                return;
+            }
+            t.BitmapSource = bitmap;
+            t.CurrentBitmapSource = bitmap;
+
+            show_image_ctr.Source = bitmap;
+            show_image_ctr.Stretch = Stretch.Fill;
+            show_image_ctr.Width = bitmap.PixelWidth;
+            show_image_ctr.Height = bitmap.PixelHeight;
+            show_image_canvas.Width = bitmap.PixelWidth;
+            show_image_canvas.Height = bitmap.PixelHeight;
+            if (show_image_canvas.Parent is FrameworkElement parentFrame)
+            {
+                parentFrame.Width = bitmap.PixelWidth;
+                parentFrame.Height = bitmap.PixelHeight;
+            }
+        }
+
+        private void LogDraftInteraction(string action, string stage, string details, long? elapsedMs = null)
+        {
+            vml?.Main?.WriteInteractionLog("DRAFT", action, stage, details, elapsedMs);
+        }
+
+        private void UpdateDraftStatusText()
+        {
+            if (DraftStatusText == null)
+            {
+                return;
+            }
+
+            if (_activeRoi != ActiveRoiTarget.None)
+            {
+                DraftStatusText.Text = $"绘制中：{_activeRoi}；左键拖动/两次点击完成，Esc 或“取消本次绘制”取消";
+                DraftStatusText.Foreground = System.Windows.Media.Brushes.OrangeRed;
+            }
+            else
+            {
+                bool dirty = IsDraftDirty();
+                DraftStatusText.Text = dirty
+                    ? "草稿状态：有未保存修改（在线 AOI 继续使用已确认配方；点保存工程后进入在线）"
+                    : "草稿状态：无未保存修改（草稿与已保存内容一致，保存按钮已置灰）";
+                DraftStatusText.Foreground = dirty
+                    ? System.Windows.Media.Brushes.DarkOrange
+                    : System.Windows.Media.Brushes.DimGray;
+            }
+
+            if (_imageSizeMismatchPendingCheck && _activeRoi == ActiveRoiTarget.None)
+            {
+                DraftStatusText.Text += "｜注意：新示教图尺寸已变化，请核对或重画旧 ROI";
+                DraftStatusText.Foreground = System.Windows.Media.Brushes.Red;
+            }
+        }
+
+        /// <summary>
+        /// 进入单一 ROI 绘制状态：连点只认第一次，其余目标立即忽略并复位高亮。
+        /// </summary>
+        private void BeginRoiDrawing(ActiveRoiTarget target)
+        {
+            if (!EnsureEditable() || _draftTool == null)
+            {
+                return;
+            }
+
+            if (_activeRoi != ActiveRoiTarget.None)
+            {
+                LogDraftInteraction("DRAW_START", "忽略重复点击", $"当前={_activeRoi}, 请求={target}");
+                return;
+            }
+
+            CancelCurrentRoiDrawing("切换绘制目标");
+            _activeRoi = target;
+            switch (target)
+            {
+                case ActiveRoiTarget.Barcode:
+                    selectbroi = true;
+                    SelectBarcodeROI.Background = System.Windows.Media.Brushes.OrangeRed;
+                    break;
+                case ActiveRoiTarget.Position:
+                    selectproi = true;
+                    SelectPositionROI.Background = System.Windows.Media.Brushes.Orange;
+                    break;
+                case ActiveRoiTarget.Dimension:
+                    selectdroi = true;
+                    SelectDimensionROI.Background = System.Windows.Media.Brushes.Orange;
+                    break;
+                case ActiveRoiTarget.MeasureObject1:
+                    selectmeasureobject1roi = true;
+                    SelectMeasureObject1ROI.Background = System.Windows.Media.Brushes.Lime;
+                    break;
+                case ActiveRoiTarget.MeasureObject2:
+                    selectmeasureobject2roi = true;
+                    SelectMeasureObject2ROI.Background = System.Windows.Media.Brushes.Cyan;
+                    break;
+                case ActiveRoiTarget.LineDetect:
+                    selectlinedetectroi = true;
+                    SelectLineDetectROI.Background = System.Windows.Media.Brushes.Gold;
+                    break;
+            }
+
+            UpdateDraftStatusText();
+            LogDraftInteraction("DRAW_START", "开始", $"目标={target}");
+        }
+
+        /// <summary>统一释放图像控件上的鼠标捕获（先把内部标志置 false，防止 LostMouseCapture 重入取消刚提交的结果）。</summary>
+        private void ReleaseRoiMouseCapture()
+        {
+            _isPointerCaptured = false;
+            UIElement target = _captureTarget;
+            _captureTarget = null;
+            try
+            {
+                if (target != null && target.IsMouseCaptured)
+                {
+                    target.ReleaseMouseCapture();
+                }
+                else if (show_image_ctr != null && show_image_ctr.IsMouseCaptured)
+                {
+                    show_image_ctr.ReleaseMouseCapture();
+                }
+            }
+            catch
+            {
+                // 释放捕获失败不影响状态复位
+            }
+        }
+
+        /// <summary>
+        /// 取消当前手势与选择状态，释放鼠标捕获并按当前草稿 ROI 重绘显示，不写回共享工具。
+        /// </summary>
+        private void CancelCurrentRoiDrawing(string reason)
+        {
+            var previous = _activeRoi;
+            _activeRoi = ActiveRoiTarget.None;
+            ReleaseRoiMouseCapture();
+            ResetDrawingStates();
+            if (t != null)
+            {
+                refreshrectangle();
+            }
+            UpdateDraftStatusText();
+            RefreshSaveButtonEnabledOnly();
+            if (previous != ActiveRoiTarget.None)
+            {
+                LogDraftInteraction("DRAW_CANCEL", "取消", $"目标={previous}, 原因={reason}");
+            }
+        }
+
+        private void RefreshSaveButtonEnabledOnly()
+        {
+            if (SaveDraftProjectButton != null)
+            {
+                SaveDraftProjectButton.IsEnabled = EnsureEditable() && IsDraftDirty();
+            }
+        }
+
+        /// <summary>
+        /// 保存草稿：先在内存构建独立候选工具（深拷贝草稿），将 XML 与草稿示教图放入同一原子文件事务提交。
+        /// 任一文件暂存或替换失败：正式 XML/JPG 不动、在线内存不动、草稿保留可重试；
+        /// 全部成功：草稿复印到在线、草稿本身保留不销毁且与在线不共享引用。
+        /// </summary>
+        internal bool CommitDraftToLiveToolAndSave(out string errorMessage)
+        {
+            errorMessage = string.Empty;
+            if (!EnsureEditable())
+            {
+                errorMessage = "当前没有编辑权限或权限已结束，草稿未写入在线与工程文件";
+                return false;
+            }
+            if (_draftTool == null || _liveTool == null)
+            {
+                errorMessage = "草稿或共享工具未就绪";
+                return false;
+            }
+
+            CancelCurrentRoiDrawing("保存工程前取消手势");
+            FlushPendingTextBindings();
+
+            ToolModel candidate = null;
+            try
+            {
+                candidate = vml.Main.CreateToolSnapshotCopy(_liveTool);
+                if (candidate == null || !vml.Main.CommitDraftToolToLive(_draftTool, candidate, true))
+                {
+                    errorMessage = "草稿深拷贝到候选工具失败，在线与正式文件未改动";
+                    return false;
+                }
+
+                string projectDirectory = System.IO.Path.Combine(
+                    vml.Main.DataModel.FaraVisionDataModel.Settingmodel.Prjdir,
+                    vml.Main.DataModel.FaraVisionDataModel.Settingmodel.Name);
+                string officialJpgPath = System.IO.Path.Combine(projectDirectory, $"Tool{_liveTool.Index}.jpg");
+                candidate.CurrentBitmapFileName = _draftImageDirty || !string.IsNullOrWhiteSpace(_temporaryImagePath)
+                    ? officialJpgPath
+                    : _liveTool.CurrentBitmapFileName;
+
+                List<BusbarCompressionSystem.Utils.AtomicFileSetItem> extraItems = null;
+                if (!string.IsNullOrWhiteSpace(_temporaryImagePath) && File.Exists(_temporaryImagePath))
+                {
+                    extraItems = new List<BusbarCompressionSystem.Utils.AtomicFileSetItem>
+                    {
+                        new BusbarCompressionSystem.Utils.AtomicFileSetItem
+                        {
+                            SourceFilePath = _temporaryImagePath,
+                            TargetPath = officialJpgPath
+                        }
+                    };
+                }
+
+                if (!vml.Main.SavePrjXmls(extraItems, candidate, out string saveError))
+                {
+                    errorMessage = $"工程保存失败：{saveError}。正式 XML 与示教图保持上一版，在线工具与草稿均未改动，可排除原因后重试";
+                    LogDraftInteraction("PROJECT_SAVE", "失败并保留草稿", errorMessage);
+                    return false;
+                }
+
+                // 文件与快照全部成功后，才把同一份草稿深拷贝应用到在线工具（引用与草稿完全断开）。
+                if (!vml.Main.CommitDraftToolToLive(_draftTool, _liveTool, true))
+                {
+                    errorMessage = "工程文件已保存，但写入在线内存异常，请立即重开工具设置核对";
+                    LogDraftInteraction("PROJECT_SAVE", "在线内存应用异常", errorMessage);
+                    return false;
+                }
+                _liveTool.CurrentBitmapFileName = candidate.CurrentBitmapFileName;
+                _draftTool.CurrentBitmapFileName = candidate.CurrentBitmapFileName;
+
+                if (!string.IsNullOrWhiteSpace(_temporaryImagePath))
+                {
+                    CleanupTemporaryDraftImage();
+                }
+                _draftImageDirty = false;
+                _imageSizeMismatchPendingCheck = false;
+                _configBaseline = CaptureConfigBaseline(t);
+                refreshrectangle();
+                RefreshSaveAndDirtyStatus();
+
+                LogDraftInteraction("PROJECT_SAVE", "完成", $"Tool{_liveTool.Index} 保存工程成功，草稿保留且与在线不共享引用");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                errorMessage = $"工程保存发生异常（正式文件保持上一版，草稿保留）：{ex.Message}";
+                LogDraftInteraction("PROJECT_SAVE", "异常", errorMessage);
+                return false;
+            }
+            finally
+            {
+                candidate?.Image?.Dispose();
+                candidate?.ShapeMatch?.ReleaseModel();
+            }
+        }
+
+        private void RestoreLiveToolSnapshot(ToolModel snapshot, ToolModel live)
+        {
+            if (snapshot == null || live == null)
+            {
+                return;
+            }
+            // 只恢复配置白名单与示教图，绝不回写在线运行结果/状态字段。
+            vml.Main.CommitDraftToolToLive(snapshot, live, true);
+        }
+
+        private void CleanupTemporaryDraftImage()
+        {
+            string path = _temporaryImagePath;
+            _temporaryImagePath = string.Empty;
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+            catch (Exception ex)
+            {
+                LogDraftInteraction("TEMP_IMAGE_CLEANUP", "失败", $"临时图片={path}, 原因={ex.Message}");
+            }
+        }
+
+        /// <summary>把草稿恢复为在线当前版本（深拷贝、不共享引用），窗口保持打开。</summary>
+        internal bool DiscardDraftChangesInPlace(string reason)
+        {
+            CancelCurrentRoiDrawing("放弃修改恢复在线版本");
+            if (!vml.Main.CommitDraftToolToLive(_liveTool, _draftTool, true))
+            {
+                ShowNotice("恢复在线版本失败，草稿保持原状，请重试", "放弃修改失败", MessageBoxIcon.Error);
+                return false;
+            }
+
+            CleanupTemporaryDraftImage();
+            _draftImageDirty = false;
+            _imageSizeMismatchPendingCheck = false;
+            ApplyDraftDisplayImage(GetDraftOriginalBitmap());
+            _configBaseline = CaptureConfigBaseline(_draftTool);
+            refreshrectangle();
+            UpdateROIParamsUIVisibility();
+            zoom_all();
+            RefreshSaveAndDirtyStatus();
+            LogDraftInteraction("DRAFT_DISCARD", "恢复为在线当前版本", $"Tool{_liveTool?.Index}, 原因={reason}");
+            return true;
+        }
+
+        /// <summary>ModelWindow 发布成功后回调：同步已发布的模板特征/基准/匹配参数与示教图到本草稿及基线，防止再保存工程时覆盖刚发布模板。</summary>
+        internal void OnModelPublishedFromModelWindow(ToolModel liveTool, bool teachingImagePublished)
+        {
+            if (liveTool == null || _draftTool == null)
+            {
+                return;
+            }
+
+            string[] publishedKeys =
+            {
+                "TemplateFeatures", "TemplateFeatureImageWidth", "TemplateFeatureImageHeight",
+                "PositionROI", "MinScore", "CandidateMinScore", "AllowAngleDelta",
+                "InitX", "InitY", "ReferenceMatchRow", "ReferenceMatchCol", "ReferenceMatchAngleDeg", "ReferencePoseConfigured"
+            };
+            foreach (string name in publishedKeys)
+            {
+                CopySingleConfigProperty(liveTool, _draftTool, name);
+            }
+            _draftTool.CurrentBitmapFileName = liveTool.CurrentBitmapFileName;
+
+            if (teachingImagePublished)
+            {
+                CleanupTemporaryDraftImage();
+                _draftImageDirty = false;
+                _imageSizeMismatchPendingCheck = false;
+                if (MainViewModel.IsValidHalconImage(liveTool.Image))
+                {
+                    HOperatorSet.CopyImage(liveTool.Image, out HObject copied);
+                    HObject oldDraftImage = _draftTool.Image;
+                    _draftTool.Image = copied;
+                    oldDraftImage?.Dispose();
+                }
+                ApplyDraftDisplayImage(GetDraftOriginalBitmap());
+            }
+
+            foreach (string name in publishedKeys)
+            {
+                var property = typeof(ToolModel).GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
+                if (property != null)
+                {
+                    _configBaseline[name] = SerializeConfigValue(property.GetValue(_draftTool, null));
+                }
+            }
+
+            refreshrectangle();
+            UpdateROIParamsUIVisibility();
+            RefreshSaveAndDirtyStatus();
+            LogDraftInteraction("MODEL_PUBLISH_SYNC", "已同步发布模板到设置草稿",
+                $"Tool{_liveTool?.Index}, 示教图同步={teachingImagePublished}, 草稿其它参数仍脏={IsDraftDirty()}");
+        }
+
+        private static void CopySingleConfigProperty(ToolModel source, ToolModel target, string propertyName)
+        {
+            var property = typeof(ToolModel).GetProperty(propertyName, BindingFlags.Public | BindingFlags.Instance);
+            if (property == null)
+            {
+                return;
+            }
+            object cloned = MainViewModel.DeepCloneConfigValue(property.GetValue(source, null), property.PropertyType);
+            property.SetValue(target, cloned, null);
+        }
+
+        /// <summary>ModelWindow 放弃/加载已发布版本回调：若外层草稿有未保存换图，同步恢复为在线示教图与 PositionROI。</summary>
+        internal void OnModelDraftRevertedToOnline()
+        {
+            if (!HasDraftTeachingImageChange)
+            {
+                return;
+            }
+            CleanupTemporaryDraftImage();
+            _draftImageDirty = false;
+            _imageSizeMismatchPendingCheck = false;
+            CopySingleConfigProperty(_liveTool, _draftTool, "PositionROI");
+            if (MainViewModel.IsValidHalconImage(_liveTool.Image))
+            {
+                HOperatorSet.CopyImage(_liveTool.Image, out HObject copied);
+                HObject oldDraftImage = _draftTool.Image;
+                _draftTool.Image = copied;
+                oldDraftImage?.Dispose();
+            }
+            ApplyDraftDisplayImage(GetDraftOriginalBitmap());
+            _configBaseline["PositionROI"] = SerializeConfigValue(_draftTool.PositionROI);
+            refreshrectangle();
+            zoom_all();
+            RefreshSaveAndDirtyStatus();
+            LogDraftInteraction("DRAFT_IMAGE_REVERT", "随模型草稿放弃恢复在线示教图", $"Tool{_liveTool?.Index}");
+        }
+
+        /// <summary>
+        /// 权限到期、切工程或关软件时调用：先提交未失焦输入框文本再判脏，取消手势并放弃草稿，写日志并统一提示。
+        /// </summary>
+        public bool TryCloseForPermissionLoss(out string notice)
+        {
+            return TryCloseForPermissionLoss("权限结束/切工程/关软件", out notice);
+        }
+
+        public bool TryCloseForPermissionLoss(string reason, out string notice)
+        {
+            if (_permissionSessionEnded)
+            {
+                notice = string.Empty;
+                return false;
+            }
+
+            FlushPendingTextBindings();
+            bool hadActiveGesture = _activeRoi != ActiveRoiTarget.None;
+            bool hadDraft = IsDraftDirty() || hadActiveGesture;
+
+            _permissionSessionEnded = true;
+            CancelCurrentRoiDrawing("权限结束或会话切换");
+            CleanupTemporaryDraftImage();
+
+            LogDraftInteraction("DRAFT_DISCARD", "权限/会话回收放弃草稿",
+                $"Tool{_liveTool?.Index}, 原因={reason}, 有未保存草稿={hadDraft}, 含未完成手势={hadActiveGesture}");
+
+            notice = hadDraft
+                ? "未保存的草稿已放弃，在线配方与工程文件保持上一版"
+                : string.Empty;
+
+            try
+            {
+                _suppressClosePrompt = true;
+                Close();
+            }
+            finally
+            {
+                _suppressClosePrompt = false;
+            }
+            return hadDraft;
+        }
+
+        private void WindowX_Closing(object sender, System.ComponentModel.CancelEventArgs e)
+        {
+            bool discardRequested = _suppressClosePrompt || _permissionSessionEnded;
+            CancelCurrentRoiDrawing("关闭工具设置");
+            if (discardRequested)
+            {
+                CleanupTemporaryDraftImage();
+                return;
+            }
+
+            if (!EnsureEditable() && !_isReadOnly)
+            {
+                FlushPendingTextBindings();
+                bool hadDirty = IsDraftDirty();
+                _permissionSessionEnded = true;
+                _suppressClosePrompt = true;
+                CleanupTemporaryDraftImage();
+                LogDraftInteraction("DRAFT_DISCARD", "关窗时发现权限已结束", $"Tool{_liveTool?.Index}, 有未保存草稿={hadDirty}");
+                ShowNotice(hadDirty
+                    ? "编辑权限已结束，未保存的草稿已放弃，在线配方与工程文件保持上一版"
+                    : "编辑权限已结束，窗口已关闭", "权限已回收", MessageBoxIcon.Warning);
+                return;
+            }
+
+            FlushPendingTextBindings();
+            if (!IsDraftDirty())
+            {
+                return;
+            }
+
+            MessageBoxResult result = AskDialog(
+                "当前工具存在未保存的工程草稿（含未失焦输入框内容）。\n" +
+                "【是】保存工程并退出（把草稿复印到在线并写工程 XML）；\n" +
+                "【否】放弃草稿并退出（在线配方与工程文件保持上一版）；\n" +
+                "【取消】继续编辑。",
+                "未保存草稿",
+                MessageBoxButton.YesNoCancel,
+                MessageBoxIcon.Question);
+
+            if (result == MessageBoxResult.Cancel)
+            {
+                e.Cancel = true;
+                LogDraftInteraction("DRAFT_CLOSE", "继续编辑", "操作员取消关闭");
+                return;
+            }
+
+            if (result == MessageBoxResult.Yes)
+            {
+                if (!CommitDraftToLiveToolAndSave(out string error))
+                {
+                    ShowNotice(error, "保存工程失败", MessageBoxIcon.Error);
+                    e.Cancel = true;
+                    return;
+                }
+            }
+            else
+            {
+                LogDraftInteraction("DRAFT_DISCARD", "放弃草稿", $"Tool{_liveTool?.Index} 关窗放弃未保存草稿");
+                CleanupTemporaryDraftImage();
+            }
+        }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            _isClosed = true;
+            _dirtyCheckTimer?.Stop();
+            CleanupTemporaryDraftImage();
+            if (_draftTool != null)
+            {
+                try { _draftTool.Image?.Dispose(); } catch { }
+                _draftTool.Image = null;
+                try { _draftTool.ShapeMatch?.ReleaseModel(); } catch { }
+            }
+            base.OnClosed(e);
+        }
+
+        private void WindowX_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Escape)
+            {
+                CancelCurrentRoiDrawing("Esc");
+                e.Handled = true;
+            }
+        }
+
+        private void WindowX_Deactivated(object sender, EventArgs e)
+        {
+            if (_activeRoi != ActiveRoiTarget.None)
+            {
+                CancelCurrentRoiDrawing("窗口失焦");
+            }
+        }
+
+        private void ContentControl_LostMouseCapture(object sender, MouseEventArgs e)
+        {
+            if (_activeRoi != ActiveRoiTarget.None)
+            {
+                CancelCurrentRoiDrawing("鼠标失捕获");
+            }
+        }
+
+        private static bool IsFiniteNumber(double value)
+        {
+            return !double.IsNaN(value) && !double.IsInfinity(value);
+        }
+
+        /// <summary>读取草稿当前示教图的实际像素宽高（不用 NaN 的 Canvas.Width，也不用全局旧 ShowBitmapSource）。</summary>
+        private void GetCanvasImageSize(out double width, out double height)
+        {
+            width = 0;
+            height = 0;
+            BitmapSource bs = GetDraftCanvasBitmapSource();
+            if (bs != null && bs.PixelWidth > 0 && bs.PixelHeight > 0)
+            {
+                width = bs.PixelWidth;
+                height = bs.PixelHeight;
+                return;
+            }
+
+            HTuple hw = null, hh = null;
+            try
+            {
+                if (MainViewModel.IsValidHalconImage(t?.Image))
+                {
+                    HOperatorSet.GetImageSize(t.Image, out hw, out hh);
+                    width = hw.I;
+                    height = hh.I;
+                    if (width > 0 && height > 0)
+                    {
+                        return;
+                    }
+                }
+            }
+            catch
+            {
+                // 继续走 ActualWidth 兜底
+            }
+            finally
+            {
+                hw?.Dispose();
+                hh?.Dispose();
+            }
+
+            if (show_image_canvas != null
+                && IsFiniteNumber(show_image_canvas.ActualWidth)
+                && IsFiniteNumber(show_image_canvas.ActualHeight))
+            {
+                width = show_image_canvas.ActualWidth;
+                height = show_image_canvas.ActualHeight;
+            }
+        }
+
+        /// <summary>
+        /// 矩形 ROI 几何校验（按图像实际像素宽高）：拒绝非有限坐标、四边越界、小于 5px 极小框，保留旧值。
+        /// 贴底边/右边拖动到边界像素时按合法最大像素索引 W-1/H-1 收敛，保证在线 reduce_domain 合法。
+        /// </summary>
+        public static bool TryValidateRectRoiGeometry(
+            System.Windows.Point p1, System.Windows.Point p2, double imageWidth, double imageHeight,
+            out int row1, out int col1, out int row2, out int col2, out string error)
+        {
+            row1 = col1 = row2 = col2 = 0;
+            error = string.Empty;
+            if (!IsFiniteNumber(imageWidth) || !IsFiniteNumber(imageHeight) || imageWidth < 6 || imageHeight < 6
+                || !IsFiniteNumber(p1.X) || !IsFiniteNumber(p1.Y) || !IsFiniteNumber(p2.X) || !IsFiniteNumber(p2.Y)
+                || p1.X < 0 || p1.Y < 0 || p2.X < 0 || p2.Y < 0
+                || p1.X > imageWidth || p1.Y > imageHeight || p2.X > imageWidth || p2.Y > imageHeight)
+            {
+                error = $"ROI 超出图像范围（图像 {imageWidth:0}x{imageHeight:0} px），已保留原值";
+                return false;
+            }
+
+            double left = Math.Min(p1.X, p2.X);
+            double top = Math.Min(p1.Y, p2.Y);
+            double right = Math.Max(p1.X, p2.X);
+            double bottom = Math.Max(p1.Y, p2.Y);
+            if (right - left < 5 || bottom - top < 5)
+            {
+                error = "ROI 太小（宽和高均需至少 5 像素），已保留原值";
+                return false;
+            }
+
+            int maxCol = (int)Math.Floor(imageWidth) - 1;
+            int maxRow = (int)Math.Floor(imageHeight) - 1;
+            col1 = Math.Max(0, (int)Math.Floor(left));
+            row1 = Math.Max(0, (int)Math.Floor(top));
+            col2 = Math.Min(maxCol, (int)Math.Ceiling(right));
+            row2 = Math.Min(maxRow, (int)Math.Ceiling(bottom));
+            if (col2 < col1 + 5 || row2 < row1 + 5 || col1 > maxCol || row1 > maxRow)
+            {
+                error = "ROI 整数化后过小或超出图像范围，已保留原值";
+                return false;
+            }
+
+            return true;
+        }
+
+        public static bool TryValidateCircleRoiGeometry(
+            System.Windows.Point center, System.Windows.Point edge, double imageWidth, double imageHeight,
+            out double centerRow, out double centerCol, out double radius, out string error)
+        {
+            centerRow = centerCol = radius = 0;
+            error = string.Empty;
+            if (!IsFiniteNumber(imageWidth) || !IsFiniteNumber(imageHeight) || imageWidth < 10 || imageHeight < 10
+                || !IsFiniteNumber(center.X) || !IsFiniteNumber(center.Y)
+                || !IsFiniteNumber(edge.X) || !IsFiniteNumber(edge.Y)
+                || center.X < 0 || center.Y < 0 || edge.X < 0 || edge.Y < 0
+                || center.X >= imageWidth || center.Y >= imageHeight || edge.X >= imageWidth || edge.Y >= imageHeight)
+            {
+                error = $"圆形 ROI 超出图像范围（图像 {imageWidth:0}x{imageHeight:0} px），已保留原值";
+                return false;
+            }
+
+            double dx = edge.X - center.X;
+            double dy = edge.Y - center.Y;
+            radius = Math.Sqrt(dx * dx + dy * dy);
+            if (radius < 5)
+            {
+                error = "圆形半径太小（至少 5 像素），已保留原值";
+                return false;
+            }
+
+            if (center.X - radius < 0 || center.Y - radius < 0
+                || center.X + radius > imageWidth - 1 || center.Y + radius > imageHeight - 1)
+            {
+                error = "圆形 ROI 边缘超出图像范围，已保留原值";
+                return false;
+            }
+
+            centerCol = center.X;
+            centerRow = center.Y;
+            return true;
+        }
+
+        public static bool TryValidateLineRoiGeometry(
+            System.Windows.Point p1, System.Windows.Point p2, double imageWidth, double imageHeight,
+            out int row1, out int col1, out int row2, out int col2, out string error)
+        {
+            row1 = col1 = row2 = col2 = 0;
+            error = string.Empty;
+            if (!IsFiniteNumber(imageWidth) || !IsFiniteNumber(imageHeight) || imageWidth < 6 || imageHeight < 6
+                || !IsFiniteNumber(p1.X) || !IsFiniteNumber(p1.Y) || !IsFiniteNumber(p2.X) || !IsFiniteNumber(p2.Y)
+                || p1.X < 0 || p1.Y < 0 || p2.X < 0 || p2.Y < 0
+                || p1.X >= imageWidth || p1.Y >= imageHeight || p2.X >= imageWidth || p2.Y >= imageHeight)
+            {
+                error = $"线段 ROI 超出图像范围（图像 {imageWidth:0}x{imageHeight:0} px），已保留原值";
+                return false;
+            }
+
+            double length = Math.Sqrt(Math.Pow(p2.X - p1.X, 2) + Math.Pow(p2.Y - p1.Y, 2));
+            if (length < 5)
+            {
+                error = "线段太短（至少 5 像素），已保留原值";
+                return false;
+            }
+
+            col1 = Math.Min((int)imageWidth - 1, Math.Max(0, (int)Math.Round(p1.X)));
+            row1 = Math.Min((int)imageHeight - 1, Math.Max(0, (int)Math.Round(p1.Y)));
+            col2 = Math.Min((int)imageWidth - 1, Math.Max(0, (int)Math.Round(p2.X)));
+            row2 = Math.Min((int)imageHeight - 1, Math.Max(0, (int)Math.Round(p2.Y)));
+            double roundedLength = Math.Sqrt(Math.Pow(col2 - col1, 2) + Math.Pow(row2 - row1, 2));
+            if (roundedLength < 5)
+            {
+                error = "线段取整后太短（至少 5 像素），已保留原值";
+                return false;
+            }
+            return true;
+        }
+
+        private bool TryValidateRectRoi(System.Windows.Point p1, System.Windows.Point p2,
+            out int row1, out int col1, out int row2, out int col2, out string error)
+        {
+            GetCanvasImageSize(out double w, out double h);
+            return TryValidateRectRoiGeometry(p1, p2, w, h, out row1, out col1, out row2, out col2, out error);
+        }
+
+        private bool TryValidateCircleRoi(System.Windows.Point center, System.Windows.Point edge,
+            out double centerRow, out double centerCol, out double radius, out string error)
+        {
+            GetCanvasImageSize(out double w, out double h);
+            return TryValidateCircleRoiGeometry(center, edge, w, h, out centerRow, out centerCol, out radius, out error);
+        }
+
+        private bool TryValidateLineRoi(System.Windows.Point p1, System.Windows.Point p2,
+            out int row1, out int col1, out int row2, out int col2, out string error)
+        {
+            GetCanvasImageSize(out double w, out double h);
+            return TryValidateLineRoiGeometry(p1, p2, w, h, out row1, out col1, out row2, out col2, out error);
+        }
+
+        private void RejectRoi(string error)
+        {
+            CancelCurrentRoiDrawing("几何校验拒绝");
+            ShowNotice(error, "ROI 无效", MessageBoxIcon.Warning, 5000);
+            LogDraftInteraction("DRAW_REJECT", "几何校验", error);
+        }
+
+        private void AcceptRoi(string details)
+        {
+            _imageSizeMismatchPendingCheck = false;
+            CancelCurrentRoiDrawing("绘制完成");
+            refreshrectangle();
+            UpdateROIParamsUIVisibility();
+            RefreshSaveAndDirtyStatus();
+            LogDraftInteraction("DRAW_COMPLETE", "提交", details);
+        }
+
+        private void CancelCurrentRoiDrawing_Click(object sender, RoutedEventArgs e)
+        {
+            CancelCurrentRoiDrawing("操作员点击取消");
+        }
+
+        private void SaveDraftProjectButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (!EnsureEditable())
+            {
+                ShowNotice("当前未开启编辑权限或权限已结束，不能保存工程", "权限校验", MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (!CommitDraftToLiveToolAndSave(out string error))
+            {
+                ShowNotice(error, "保存工程失败", MessageBoxIcon.Error);
+                return;
+            }
+
+            ShowNotice("工程已保存：草稿已复印到在线并写入工程 XML（保存后草稿保留、与在线不共用引用；未改模板模型 .shm）",
+                "保存工程", MessageBoxIcon.Success, 6000);
+        }
+
+        /// <summary>放弃修改：草稿恢复为在线当前版本，草稿本身与窗口继续保留，不关闭窗口。</summary>
+        private void DiscardDraftButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (!EnsureEditable())
+            {
+                ShowNotice("当前没有编辑权限，操作已忽略", "权限校验", MessageBoxIcon.Warning);
+                return;
+            }
+            if (DiscardDraftChangesInPlace("点击放弃修改按钮"))
+            {
+                ShowNotice("已放弃未保存修改：草稿已恢复为在线当前版本（窗口保持打开，在线与工程文件未改动）",
+                    "放弃修改", MessageBoxIcon.Info, 5000);
+            }
+        }
+
+        #endregion
 
         /// <summary>
         /// 窗体加载时初始化尺寸测量UI与ROI显示，避免工具切换后的状态残留
@@ -115,7 +1160,7 @@ namespace BusbarCompressionSystem.Model.FaraVision
                         DimensionCompensationPanel.Visibility = Visibility.Visible;
                     }
 
-                    // 按当前测量类型同步 ROI 类型（Line/Circle），无需用户再次切换下拉框
+                    // 按当前测量类型同步 ROI 类型（Line/Circle），只写草稿
                     ApplyMeasureTypeToROIType();
                     t.NormalizeDimensionLineMetrologyParametersForProjectLoad(out _);
                     t.NormalizeDimensionCircleMetrologyParametersForProjectLoad(out _);
@@ -131,21 +1176,16 @@ namespace BusbarCompressionSystem.Model.FaraVision
                     }
                 }
 
-                // 同步参数区显隐
+                ApplyDraftDisplayImage(GetDraftOriginalBitmap());
                 UpdateROIParamsUIVisibility();
-
-                // 刷新已保存的 ROI 叠加显示（仅WPF Canvas，不触发HALCON预览）
                 refreshrectangle();
-
-                // 清理临时绘制状态与按钮高亮
                 ResetDrawingStates();
+                zoom_all();
 
-                // 清理 HALCON 预览残留，防止工具切换时出现旧图像叠加
                 if (vml?.Main?.DataModel?.FaraVisionDataModel?.Settingmodel?.HWindow != null)
                 {
                     vml.Main.DataModel.FaraVisionDataModel.Settingmodel.HWindow.ClearWindow();
                 }
-
             }
             catch (Exception ex)
             {
@@ -153,7 +1193,21 @@ namespace BusbarCompressionSystem.Model.FaraVision
             }
             finally
             {
-                if (_isReadOnly)
+                // 初始规范化完成后再记录基线，保证刚打开时“无未保存修改”、保存按钮置灰。
+                _configBaseline = CaptureConfigBaseline(t);
+                RefreshSaveAndDirtyStatus();
+
+                if (_dirtyCheckTimer == null)
+                {
+                    _dirtyCheckTimer = new System.Windows.Threading.DispatcherTimer(
+                        TimeSpan.FromMilliseconds(500),
+                        System.Windows.Threading.DispatcherPriority.Background,
+                        (s, args) => RefreshSaveAndDirtyStatus(),
+                        Dispatcher);
+                }
+                _dirtyCheckTimer.Start();
+
+                if (_isReadOnly || !EnsureEditable())
                 {
                     try
                     {
@@ -187,6 +1241,11 @@ namespace BusbarCompressionSystem.Model.FaraVision
                 DimensionCompensationPanel.Visibility = Visibility.Collapsed;
             }
             ApplyReadOnlyToElement(ToolParameterPanel);
+            if (SaveDraftProjectButton != null)
+            {
+                SaveDraftProjectButton.IsEnabled = false;
+                CancelRoiDrawingButton.IsEnabled = false;
+            }
         }
 
         /// <summary>
@@ -315,7 +1374,15 @@ namespace BusbarCompressionSystem.Model.FaraVision
         /// <returns>true 表示可继续参数编辑流程；false 表示当前为只读查看，应中止写回。</returns>
         private bool EnsureEditable()
         {
-            return !_isReadOnly;
+            return !_isReadOnly
+                && !_permissionSessionEnded
+                && !_isClosed
+                && vml != null
+                && vml.Main != null
+                && vml.Main.DataModel != null
+                && vml.Main.DataModel.FaraVisionDataModel != null
+                && vml.Main.DataModel.FaraVisionDataModel.Settingmodel != null
+                && vml.Main.DataModel.FaraVisionDataModel.Settingmodel.permission;
         }
 
         /// <summary>
@@ -356,47 +1423,163 @@ namespace BusbarCompressionSystem.Model.FaraVision
         {
             if (!EnsureEditable())
             {
+                ShowNotice("当前未开启编辑权限或权限已结束，不能更换示教图", "权限校验", MessageBoxIcon.Warning);
                 return;
             }
 
             try
             {
-                OpenFileDialog ofd = new OpenFileDialog();
-                ofd.Filter = "*.jpg|*.jpg";
+                OpenFileDialog ofd = new OpenFileDialog
+                {
+                    Filter = "图片文件|*.jpg;*.jpeg;*.bmp;*.png|JPG文件|*.jpg;*.jpeg|BMP文件|*.bmp|PNG文件|*.png"
+                };
                 if (ofd.ShowDialog() == true)
                 {
-                    string filename = ofd.FileName;
-
-                    // 1. 加载并转换图片
-                    if (!LoadAndConvertImage(filename))
-                    {
-                        return; // 加载失败，LoadAndConvertImage已显示错误提示
-                    }
-
-                    // 2. 保存图片到项目目录
-                    string newfilename = $"{vml.Main.DataModel.FaraVisionDataModel.Settingmodel.Prjdir}\\{vml.Main.DataModel.FaraVisionDataModel.Settingmodel.Name}\\Tool{t.Index}.jpg";
-                    string dir = System.IO.Path.GetDirectoryName(newfilename);
-                    if (!Directory.Exists(dir))
-                    {
-                        Directory.CreateDirectory(dir);
-                    }
-                    File.Copy(filename, newfilename, true);
-
-                    // 3. 缩放图片以适应窗口
-                    zoom_all();
-                    
-                    // 4. 刷新已保存的ROI显示（修复切换图片后ROI不显示的问题）
-                    refreshrectangle();
-                    
-                    // 5. 重置绘制状态（修复无法重新绘制ROI的问题）
-                    ResetDrawingStates();
+                    SelectTeachingImageForDraft(ofd.FileName, true);
                 }
             }
             catch (Exception ex)
             {
-                NoticeBox.Show(ex.Message, "错误", MessageBoxIcon.Error, true, 10000);
+                ShowNotice(ex.Message, "错误", MessageBoxIcon.Error, 10000);
             }
-            GC.Collect();
+        }
+
+        /// <summary>
+        /// 选择示教图到草稿：先在临时文件落盘并生成位图成功后才替换草稿图像，立刻显示；
+        /// 正式 ToolN.jpg 只在“保存工程”或“保存并发布”成功时才替换，放弃不会覆盖正式图。
+        /// </summary>
+        internal bool SelectTeachingImageForDraft(string filename, bool promptSizeMismatch)
+        {
+            if (!EnsureEditable())
+            {
+                ShowNotice("当前没有编辑权限，不能选择示教图", "权限校验", MessageBoxIcon.Warning);
+                return false;
+            }
+
+            int oldWidth = 0, oldHeight = 0;
+            try
+            {
+                if (MainViewModel.IsValidHalconImage(t.Image))
+                {
+                    HTuple ow = null, oh = null;
+                    HOperatorSet.GetImageSize(t.Image, out ow, out oh);
+                    oldWidth = ow.I;
+                    oldHeight = oh.I;
+                    ow?.Dispose();
+                    oh?.Dispose();
+                }
+            }
+            catch { }
+
+            string nextTemporaryPath = null;
+            bool adopted = false;
+            try
+            {
+                // 1. 先读入独立新图并生成临时 JPG（失败不碰草稿原图与旧临时路径）
+                HObject newImage = null;
+                try
+                {
+                    HOperatorSet.ReadImage(out newImage, filename);
+                }
+                catch (Exception readEx)
+                {
+                    ShowNotice($"图片读取失败：{readEx.Message}", "选择示教图失败", MessageBoxIcon.Error);
+                    return false;
+                }
+
+                try
+                {
+                    HTuple nw = null, nh = null;
+                    HOperatorSet.GetImageSize(newImage, out nw, out nh);
+                    int width = nw.I, height = nh.I;
+                    nw?.Dispose();
+                    nh?.Dispose();
+                    if (width <= 0 || height <= 0)
+                    {
+                        ShowNotice("所选图片尺寸无效（宽或高为 0）", "选择示教图失败", MessageBoxIcon.Warning);
+                        return false;
+                    }
+
+                    string temporaryDirectory = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "BusbarCompressionSystem", "DraftImages");
+                    Directory.CreateDirectory(temporaryDirectory);
+                    nextTemporaryPath = System.IO.Path.Combine(temporaryDirectory, $"Tool{t.Index}-{Guid.NewGuid():N}.jpg");
+                    // 统一写成标准 JPG 临时副本，正式 ToolN.jpg 格式保持不变。
+                    HOperatorSet.WriteImage(newImage, "jpg", 0, nextTemporaryPath);
+                    if (!File.Exists(nextTemporaryPath) || new FileInfo(nextTemporaryPath).Length == 0)
+                    {
+                        throw new IOException("草稿临时示教图写入失败或文件为空");
+                    }
+
+                    // 2. 位图转换成功后才切换草稿对象
+                    BitmapSource displayBitmap = vml.Main.CreateFrozenBitmapSourceFromImage(newImage, false);
+                    if (displayBitmap == null)
+                    {
+                        throw new InvalidOperationException("新示教图转换为界面显示位图失败");
+                    }
+
+                    CancelCurrentRoiDrawing("选图前取消未完成绘制");
+                    HObject previousImage = t.Image;
+                    t.Image = newImage;
+                    newImage = null;
+                    previousImage?.Dispose();
+
+                    CleanupTemporaryDraftImage();
+                    _temporaryImagePath = nextTemporaryPath;
+                    nextTemporaryPath = null;
+                    _draftImageDirty = true;
+                    adopted = true;
+
+                    ApplyDraftDisplayImage(displayBitmap);
+                    ResetDrawingStates();
+                    refreshrectangle();
+                    zoom_all();
+                    RefreshSaveAndDirtyStatus();
+
+                    // 3. 新图尺寸变化时明确提示核对旧 ROI，绝不默默错位
+                    bool sizeChanged = oldWidth > 0 && oldHeight > 0 && (oldWidth != width || oldHeight != height);
+                    if (sizeChanged)
+                    {
+                        _imageSizeMismatchPendingCheck = true;
+                        string mismatchMsg =
+                            $"新示教图尺寸由 {oldWidth}x{oldHeight} px 变为 {width}x{height} px。旧 ROI 坐标未自动缩放，可能错位，请逐一核对或重画相关 ROI（放弃不会覆盖正式示教图）。";
+                        LogDraftInteraction("IMAGE_SELECT_SIZE_MISMATCH", "提示核对", $"Tool{t.Index}, {oldWidth}x{oldHeight} -> {width}x{height}");
+                        UpdateDraftStatusText();
+                        if (promptSizeMismatch)
+                        {
+                            ShowNotice(mismatchMsg, "示教图尺寸已变化", MessageBoxIcon.Warning, 9000);
+                        }
+                    }
+                    else
+                    {
+                        LogDraftInteraction("IMAGE_SELECT", "选图成功仅进草稿", $"Tool{t.Index}, 尺寸={width}x{height}");
+                    }
+                    return true;
+                }
+                finally
+                {
+                    newImage?.Dispose();
+                }
+            }
+            catch (Exception ex)
+            {
+                ShowNotice($"选图失败（草稿原图与正式示教图均未改变）：{ex.Message}", "选择示教图失败", MessageBoxIcon.Error);
+                LogDraftInteraction("IMAGE_SELECT_FAIL", "异常", ex.Message);
+                return false;
+            }
+            finally
+            {
+                if (!adopted && !string.IsNullOrWhiteSpace(nextTemporaryPath))
+                {
+                    try
+                    {
+                        if (File.Exists(nextTemporaryPath))
+                        {
+                            File.Delete(nextTemporaryPath);
+                        }
+                    }
+                    catch { }
+                }
+            }
         }
 
         #region 画矩形
@@ -417,159 +1600,183 @@ namespace BusbarCompressionSystem.Model.FaraVision
         /// </summary>
         private void rectange_MouseMove(object sender, MouseEventArgs e)
         {
-            if (_isReadOnly &&
-                (_circleDrawingInProgress || _lineDrawingInProgress || _started ||
-                 selectbroi || selectproi || selectdroi || selectmeasureobject1roi || selectmeasureobject2roi || selectlinedetectroi))
+            HandleCanvasPointerMove(e.GetPosition(show_image_canvas), e.LeftButton == MouseButtonState.Pressed);
+        }
+
+        /// <summary>拖动/两击移动核心状态机：全程夹取到图像像素范围内更新预览，保证预览有限且始终可见。</summary>
+        internal void HandleCanvasPointerMove(System.Windows.Point currentPoint, bool leftButtonPressed)
+        {
+            if (!EnsureEditable() || _activeRoi == ActiveRoiTarget.None)
             {
                 return;
             }
 
-            // === 分支1：圆形ROI实时预览 ===
-            if (_circleDrawingInProgress)
+            // 拖动手势中鼠标键已松开（典型为窗口外松开未收到 MouseUp）：立即取消复位，保留旧 ROI。
+            if (_started && !leftButtonPressed)
             {
-                var currentPoint = e.GetPosition(show_image_canvas);
-                // 计算当前半径
-                double radius = Math.Sqrt(
-                    Math.Pow(currentPoint.X - _circleCenter.X, 2) +
-                    Math.Pow(currentPoint.Y - _circleCenter.Y, 2)
-                );
-                
-                // 更新圆形预览
-                UpdateCirclePreview(_circleCenter, radius);
-                return;
-            }
-            
-            // === 分支2：线段ROI实时预览 ===
-            if (_lineDrawingInProgress && (selectmeasureobject1roi || selectmeasureobject2roi || selectlinedetectroi))
-            {
-                var currentPoint = e.GetPosition(show_image_canvas);
-
-                if (selectmeasureobject1roi)
-                {
-                    LineMeasureObject1.X2 = currentPoint.X;
-                    LineMeasureObject1.Y2 = currentPoint.Y;
-                }
-                else if (selectmeasureobject2roi)
-                {
-                    LineMeasureObject2.X2 = currentPoint.X;
-                    LineMeasureObject2.Y2 = currentPoint.Y;
-                }
-                else if (selectlinedetectroi)
-                {
-                    LineLineDetect.X2 = currentPoint.X;
-                    LineLineDetect.Y2 = currentPoint.Y;
-                }
+                CancelCurrentRoiDrawing("鼠标在窗口外松开，状态已复位");
+                LogDraftInteraction("DRAW_POINTER_UP_OUTSIDE", "状态复位", $"目标={_activeRoi}");
                 return;
             }
 
-            // === 分支3：矩形ROI拖动绘制实时预览 ===
+            if (!IsFiniteNumber(currentPoint.X) || !IsFiniteNumber(currentPoint.Y))
+            {
+                return;
+            }
+
+            GetCanvasImageSize(out double canvasWidth, out double canvasHeight);
+            if (!IsFiniteNumber(canvasWidth) || !IsFiniteNumber(canvasHeight) || canvasWidth <= 0 || canvasHeight <= 0)
+            {
+                return;
+            }
+
+            double x = Math.Max(0, Math.Min(canvasWidth, currentPoint.X));
+            double y = Math.Max(0, Math.Min(canvasHeight, currentPoint.Y));
+
+            // 圆形ROI预览：半径同时限制在图像内可放下的最大半径，预览永不飞出边界且有限
+            if (_circleDrawingInProgress && !_isFirstCircleClick)
+            {
+                double maxFitRadius = Math.Min(Math.Min(_circleCenter.X, canvasWidth - _circleCenter.X),
+                    Math.Min(_circleCenter.Y, canvasHeight - _circleCenter.Y));
+                maxFitRadius = Math.Max(0, maxFitRadius - 0.5);
+                double rawRadius = Math.Sqrt(Math.Pow(x - _circleCenter.X, 2) + Math.Pow(y - _circleCenter.Y, 2));
+                double previewRadius = Math.Min(rawRadius, maxFitRadius);
+                if (IsFiniteNumber(previewRadius) && previewRadius >= 0)
+                {
+                    UpdateCirclePreview(_circleCenter, previewRadius);
+                }
+                return;
+            }
+
+            if (_circleDrawingInProgress && _isFirstCircleClick)
+            {
+                UpdateCirclePreview(_circleCenter, 0);
+                return;
+            }
+
+            // 线段ROI预览：两击等待第二点时不按住左键也跟手（修正原首击后无预览问题）
+            if (_lineDrawingInProgress && !_isFirstLineClick)
+            {
+                if (_activeRoi == ActiveRoiTarget.MeasureObject1)
+                {
+                    LineMeasureObject1.X2 = x;
+                    LineMeasureObject1.Y2 = y;
+                }
+                else if (_activeRoi == ActiveRoiTarget.MeasureObject2)
+                {
+                    LineMeasureObject2.X2 = x;
+                    LineMeasureObject2.Y2 = y;
+                }
+                else if (_activeRoi == ActiveRoiTarget.LineDetect)
+                {
+                    LineLineDetect.X2 = x;
+                    LineLineDetect.Y2 = y;
+                }
+                return;
+            }
+
+            // 矩形ROI拖动实时预览：始终有限且在图像内可见
             if (_started)
             {
-                var point = e.GetPosition(show_image_canvas);
-                var rect = new Rect(_downPoint, point);
-                if (selectbroi)
+                var rect = new Rect(_downPoint, new System.Windows.Point(x, y));
+                System.Windows.Shapes.Rectangle target = _activeRoi == ActiveRoiTarget.Barcode
+                    ? RectangleBarcode
+                    : _activeRoi == ActiveRoiTarget.Position ? RectanglePosition : RectangleDimension;
+                if (rect.IsEmpty || !IsFiniteNumber(rect.Width) || !IsFiniteNumber(rect.Height))
                 {
-                    RectangleBarcode.Margin = new Thickness(rect.Left, rect.Top, 0, 0);
-                    RectangleBarcode.Width = rect.Width;
-                    RectangleBarcode.Height = rect.Height;
+                    return;
                 }
-                else if (selectproi)
-                {
-                    RectanglePosition.Margin = new Thickness(rect.Left, rect.Top, 0, 0);
-                    RectanglePosition.Width = rect.Width;
-                    RectanglePosition.Height = rect.Height;
-                }
-                else if (selectdroi)
-                {
-                    RectangleDimension.Margin = new Thickness(rect.Left, rect.Top, 0, 0);
-                    RectangleDimension.Width = rect.Width;
-                    RectangleDimension.Height = rect.Height;
-                }
+                target.Margin = new Thickness(rect.Left, rect.Top, 0, 0);
+                target.Width = rect.Width;
+                target.Height = rect.Height;
             }
         }
 
-        /// <summary>
-        /// 统一的鼠标按下事件处理器（Canvas层MouseDown事件）
-        /// 
-        /// 职责：
-        /// - 圆形ROI：记录圆心位置，初始化预览控件
-        /// - 线段ROI：记录起点位置，初始化预览线段
-        /// - 矩形ROI：记录起点位置，标记拖动开始
-        /// 
-        /// 调用链：
-        /// ContentControl_MouseLeftButtonDown → rectange_MouseDown → [分支处理]
-        /// </summary>
         private void rectange_MouseDown(object sender, MouseButtonEventArgs e)
         {
-            if (_isReadOnly &&
-                (selectbroi || selectproi || selectdroi || selectmeasureobject1roi || selectmeasureobject2roi || selectlinedetectroi))
+            if (e.LeftButton != MouseButtonState.Pressed)
+            {
+                return;
+            }
+            HandleCanvasPointerDown(e.GetPosition(show_image_canvas));
+        }
+
+        /// <summary>鼠标按下核心状态机：按草稿图像像素尺寸校验起点并尝试鼠标捕获。</summary>
+        internal void HandleCanvasPointerDown(System.Windows.Point clickPoint)
+        {
+            if (!EnsureEditable() || _activeRoi == ActiveRoiTarget.None || t == null)
             {
                 return;
             }
 
-            // === 分支1：圆形ROI第一次点击（记录圆心） ===
-            if ((selectmeasureobject1roi && t.MeasureObject1ROI.Type == ROIType.Circle) ||
-                (selectmeasureobject2roi && t.MeasureObject2ROI.Type == ROIType.Circle))
+            GetCanvasImageSize(out double canvasWidth, out double canvasHeight);
+            if (!IsFiniteNumber(canvasWidth) || !IsFiniteNumber(canvasHeight) || canvasWidth <= 0 || canvasHeight <= 0
+                || !IsFiniteNumber(clickPoint.X) || !IsFiniteNumber(clickPoint.Y)
+                || clickPoint.X < 0 || clickPoint.Y < 0 || clickPoint.X > canvasWidth || clickPoint.Y > canvasHeight)
+            {
+                RejectRoi($"起点超出图像范围（图像 {canvasWidth:0}x{canvasHeight:0} px），已保留原值");
+                return;
+            }
+
+            // 捕获鼠标：真实按住左键时 WPF CaptureMouse 返回 true，窗口外松开也能收到 MouseUp；
+            // 若捕获失败也不把状态卡死，由 Move(leftButton=false)/Deactivated/LostCapture 兜底复位。
+            if (!_isPointerCaptured)
+            {
+                _captureTarget = show_image_ctr;
+                bool captured = false;
+                try
+                {
+                    captured = _captureTarget != null && _captureTarget.CaptureMouse();
+                }
+                catch
+                {
+                    captured = false;
+                }
+                _isPointerCaptured = captured;
+                if (!captured)
+                {
+                    _captureTarget = null;
+                }
+            }
+
+            if ((_activeRoi == ActiveRoiTarget.MeasureObject1 && t.MeasureObject1ROI.Type == ROIType.Circle) ||
+                (_activeRoi == ActiveRoiTarget.MeasureObject2 && t.MeasureObject2ROI.Type == ROIType.Circle))
             {
                 if (!_circleDrawingInProgress)
                 {
-                    // 第一次点击：记录圆心
-                    var clickPoint = e.GetPosition(show_image_canvas);
                     _circleCenter = clickPoint;
                     _circleDrawingInProgress = true;
-                    _isFirstCircleClick = true;  // 标记这是第一次点击
-                    
-                    // 初始化预览圆形控件
+                    _isFirstCircleClick = true;
                     InitializeCirclePreview();
+                    UpdateCirclePreview(_circleCenter, 0);
                 }
-                // 第二次点击在MouseUp中处理
                 return;
             }
-            
-            // === 分支2：线段ROI第一次点击（记录起点） ===
-            if ((selectmeasureobject1roi && t.MeasureObject1ROI.Type == ROIType.Line) ||
-                (selectmeasureobject2roi && t.MeasureObject2ROI.Type == ROIType.Line) ||
-                selectlinedetectroi)
-            {
-                var clickPoint = e.GetPosition(show_image_canvas);
 
+            if ((_activeRoi == ActiveRoiTarget.MeasureObject1 && t.MeasureObject1ROI.Type == ROIType.Line) ||
+                (_activeRoi == ActiveRoiTarget.MeasureObject2 && t.MeasureObject2ROI.Type == ROIType.Line) ||
+                _activeRoi == ActiveRoiTarget.LineDetect)
+            {
                 if (!_lineDrawingInProgress)
                 {
-                    // 第一次点击：记录起点
                     _lineStartPoint = clickPoint;
                     _lineDrawingInProgress = true;
+                    _isFirstLineClick = true;
 
-                    // 更新Line控件起点
-                    if (selectmeasureobject1roi)
-                    {
-                        LineMeasureObject1.X1 = clickPoint.X;
-                        LineMeasureObject1.Y1 = clickPoint.Y;
-                        LineMeasureObject1.X2 = clickPoint.X;  // 终点暂时与起点相同
-                        LineMeasureObject1.Y2 = clickPoint.Y;
-                    }
-                    else if (selectmeasureobject2roi)
-                    {
-                        LineMeasureObject2.X1 = clickPoint.X;
-                        LineMeasureObject2.Y1 = clickPoint.Y;
-                        LineMeasureObject2.X2 = clickPoint.X;
-                        LineMeasureObject2.Y2 = clickPoint.Y;
-                    }
-                    else if (selectlinedetectroi)
-                    {
-                        LineLineDetect.X1 = clickPoint.X;
-                        LineLineDetect.Y1 = clickPoint.Y;
-                        LineLineDetect.X2 = clickPoint.X;
-                        LineLineDetect.Y2 = clickPoint.Y;
-                    }
+                    System.Windows.Shapes.Line target = _activeRoi == ActiveRoiTarget.MeasureObject1
+                        ? LineMeasureObject1
+                        : _activeRoi == ActiveRoiTarget.MeasureObject2 ? LineMeasureObject2 : LineLineDetect;
+                    target.X1 = clickPoint.X;
+                    target.Y1 = clickPoint.Y;
+                    target.X2 = clickPoint.X;
+                    target.Y2 = clickPoint.Y;
                 }
-                // 第二次点击在MouseUp中处理
                 return;
             }
 
-            // === 分支3：矩形ROI拖动开始（记录起点） ===
-            if (selectproi || selectbroi || selectdroi)
+            if (_activeRoi == ActiveRoiTarget.Position || _activeRoi == ActiveRoiTarget.Barcode || _activeRoi == ActiveRoiTarget.Dimension)
             {
-                _downPoint = e.GetPosition(show_image_canvas);
+                _downPoint = clickPoint;
                 _started = true;
             }
         }
@@ -596,176 +1803,132 @@ namespace BusbarCompressionSystem.Model.FaraVision
         /// </summary>
         private void rectange_MouseUp(object sender, MouseButtonEventArgs e)
         {
-            if (_isReadOnly &&
-                (selectbroi || selectproi || selectdroi || selectmeasureobject1roi || selectmeasureobject2roi || selectlinedetectroi ||
-                 _circleDrawingInProgress || _lineDrawingInProgress || _started))
+            if (e.ChangedButton != MouseButton.Left)
+            {
+                return;
+            }
+            HandleCanvasPointerUp(e.GetPosition(show_image_canvas));
+        }
+
+        /// <summary>
+        /// 鼠标抬起核心状态机：矩形松开提交/拒绝并释放捕获；
+        /// 圆与线第一击抬起只切换“等待第二点”并保留捕获与跟手预览，第二击完成或校验拒绝统一释放捕获复位。
+        /// </summary>
+        internal void HandleCanvasPointerUp(System.Windows.Point endPoint)
+        {
+            if (_activeRoi == ActiveRoiTarget.None)
             {
                 return;
             }
 
-            // === 分支1：圆形ROI完成处理 ===
-            if (_circleDrawingInProgress && (selectmeasureobject1roi || selectmeasureobject2roi))
+            string error;
+            if (_circleDrawingInProgress)
             {
-                // 如果是第一次点击的MouseUp，忽略它，等待用户移动鼠标后的第二次点击
                 if (_isFirstCircleClick)
                 {
-                    _isFirstCircleClick = false;  // 标记下次点击为第二次
-                    return;  // 忽略第一次点击的MouseUp
-                }
-                
-                // 第二次点击：确定半径
-                var endPoint = e.GetPosition(show_image_canvas);
-                
-                // 计算半径
-                double radius = Math.Sqrt(
-                    Math.Pow(endPoint.X - _circleCenter.X, 2) +
-                    Math.Pow(endPoint.Y - _circleCenter.Y, 2)
-                );
-                
-                // 检查半径是否有效（至少5像素）
-                if (radius < 5)
-                {
-                    // 半径太小，忽略
-                    RemoveCirclePreview();
-                    _circleDrawingInProgress = false;
-                    _isFirstCircleClick = true;  // 重置状态
+                    _isFirstCircleClick = false;
+                    UpdateDraftStatusText();
                     return;
                 }
-                
-                // 保存圆形ROI数据（Row=Y, Col=X）
-                if (selectmeasureobject1roi)
-                {
-                    t.MeasureObject1ROI.CircleCenterRow = _circleCenter.Y;
-                    t.MeasureObject1ROI.CircleCenterCol = _circleCenter.X;
-                    t.MeasureObject1ROI.CircleRadius = radius;
-                    
-                    selectmeasureobject1roi = false;
-                    SelectMeasureObject1ROI.Background = System.Windows.Media.Brushes.Gray;
-                }
-                else if (selectmeasureobject2roi)
-                {
-                    t.MeasureObject2ROI.CircleCenterRow = _circleCenter.Y;
-                    t.MeasureObject2ROI.CircleCenterCol = _circleCenter.X;
-                    t.MeasureObject2ROI.CircleRadius = radius;
-                    
-                    selectmeasureobject2roi = false;
-                    SelectMeasureObject2ROI.Background = System.Windows.Media.Brushes.Gray;
-                }
-                
-                // 清理WPF预览圆形
-                RemoveCirclePreview();
-                _circleDrawingInProgress = false;
-                _isFirstCircleClick = true;  // 重置状态，准备下次绘制
 
-                // 刷新UI上保存的ROI显示（包含新增的圆形ROI持久化显示）
-                refreshrectangle();
-                
-                // 更新UI参数显示
-                UpdateROIParamsUIVisibility();
-                
-                
+                if (!TryValidateCircleRoi(_circleCenter, endPoint, out double centerRow, out double centerCol, out double radius, out error))
+                {
+                    RejectRoi(error);
+                    return;
+                }
+
+                if (_activeRoi == ActiveRoiTarget.MeasureObject1)
+                {
+                    t.MeasureObject1ROI.CircleCenterRow = centerRow;
+                    t.MeasureObject1ROI.CircleCenterCol = centerCol;
+                    t.MeasureObject1ROI.CircleRadius = radius;
+                }
+                else if (_activeRoi == ActiveRoiTarget.MeasureObject2)
+                {
+                    t.MeasureObject2ROI.CircleCenterRow = centerRow;
+                    t.MeasureObject2ROI.CircleCenterCol = centerCol;
+                    t.MeasureObject2ROI.CircleRadius = radius;
+                }
+
+                RemoveCirclePreview();
+                AcceptRoi($"目标={_activeRoi}, 圆心=({centerRow:F1},{centerCol:F1}), 半径={radius:F1}");
                 return;
             }
-            
-            // === 分支2：线段ROI完成处理 ===
-            if (_lineDrawingInProgress && (selectmeasureobject1roi || selectmeasureobject2roi || selectlinedetectroi))
+
+            if (_lineDrawingInProgress)
             {
-                var endPoint = e.GetPosition(show_image_canvas);
-
-                // 检查线段长度是否有效（至少5像素）
-                double lineLength = Math.Sqrt(
-                    Math.Pow(endPoint.X - _lineStartPoint.X, 2) +
-                    Math.Pow(endPoint.Y - _lineStartPoint.Y, 2)
-                );
-
-                if (lineLength < 5)
+                if (_isFirstLineClick)
                 {
-                    // 线段太短，忽略
-                    _lineDrawingInProgress = false;
+                    _isFirstLineClick = false;
+                    UpdateDraftStatusText();
                     return;
                 }
 
-                // 保存线段ROI数据（Row=Y, Col=X）
-                if (selectmeasureobject1roi)
+                if (!TryValidateLineRoi(_lineStartPoint, endPoint, out int lRow1, out int lCol1, out int lRow2, out int lCol2, out error))
                 {
-                    t.MeasureObject1ROI.Row1 = (int)_lineStartPoint.Y;
-                    t.MeasureObject1ROI.Col1 = (int)_lineStartPoint.X;
-                    t.MeasureObject1ROI.Row2 = (int)endPoint.Y;
-                    t.MeasureObject1ROI.Col2 = (int)endPoint.X;
-
-                    selectmeasureobject1roi = false;
-                    SelectMeasureObject1ROI.Background = System.Windows.Media.Brushes.Gray;
+                    RejectRoi(error);
+                    return;
                 }
-                else if (selectmeasureobject2roi)
+
+                if (_activeRoi == ActiveRoiTarget.MeasureObject1)
                 {
-                    t.MeasureObject2ROI.Row1 = (int)_lineStartPoint.Y;
-                    t.MeasureObject2ROI.Col1 = (int)_lineStartPoint.X;
-                    t.MeasureObject2ROI.Row2 = (int)endPoint.Y;
-                    t.MeasureObject2ROI.Col2 = (int)endPoint.X;
-
-                    selectmeasureobject2roi = false;
-                    SelectMeasureObject2ROI.Background = System.Windows.Media.Brushes.Gray;
+                    t.MeasureObject1ROI.Row1 = lRow1;
+                    t.MeasureObject1ROI.Col1 = lCol1;
+                    t.MeasureObject1ROI.Row2 = lRow2;
+                    t.MeasureObject1ROI.Col2 = lCol2;
                 }
-                else if (selectlinedetectroi)
+                else if (_activeRoi == ActiveRoiTarget.MeasureObject2)
+                {
+                    t.MeasureObject2ROI.Row1 = lRow1;
+                    t.MeasureObject2ROI.Col1 = lCol1;
+                    t.MeasureObject2ROI.Row2 = lRow2;
+                    t.MeasureObject2ROI.Col2 = lCol2;
+                }
+                else if (_activeRoi == ActiveRoiTarget.LineDetect)
                 {
                     t.LineDetectROI.Type = ROIType.Line;
-                    t.LineDetectROI.Row1 = (int)_lineStartPoint.Y;
-                    t.LineDetectROI.Col1 = (int)_lineStartPoint.X;
-                    t.LineDetectROI.Row2 = (int)endPoint.Y;
-                    t.LineDetectROI.Col2 = (int)endPoint.X;
-
-                    selectlinedetectroi = false;
-                    SelectLineDetectROI.Background = System.Windows.Media.Brushes.Gray;
+                    t.LineDetectROI.Row1 = lRow1;
+                    t.LineDetectROI.Col1 = lCol1;
+                    t.LineDetectROI.Row2 = lRow2;
+                    t.LineDetectROI.Col2 = lCol2;
                 }
 
-                _lineDrawingInProgress = false;
-
-                // 刷新UI显示（仅WPF Canvas叠加层）
-                refreshrectangle();
-                UpdateROIParamsUIVisibility();
-              
+                AcceptRoi($"目标={_activeRoi}, 起点=({lRow1},{lCol1}), 终点=({lRow2},{lCol2})");
                 return;
             }
 
-            // === 分支3：矩形ROI拖动完成处理（二维码/位置/面积检测） ===
-            if (selectbroi)
+            if (_started)
             {
-                _started = false;
-                if (RectangleBarcode.Width == 0 || RectangleBarcode.Height == 0) { return; }
-                if (double.IsNaN(RectangleBarcode.Width) || double.IsNaN(RectangleBarcode.Height)) { return; }
-                t.BarCodeROI.Row1 = (int)RectangleBarcode.Margin.Top;
-                t.BarCodeROI.Col1 = (int)RectangleBarcode.Margin.Left;
-                t.BarCodeROI.Row2 = (int)(RectangleBarcode.Margin.Top + RectangleBarcode.Height);
-                t.BarCodeROI.Col2 = (int)(RectangleBarcode.Margin.Left + RectangleBarcode.Width);
-                selectbroi = false;
-                SelectBarcodeROI.Background = selectproi ? System.Windows.Media.Brushes.OrangeRed : System.Windows.Media.Brushes.Gray;
-            }
-            else if (selectproi)
-            {
-                _started = false;
-                if (RectanglePosition.Width == 0 || RectanglePosition.Height == 0) { return; }
-                if (double.IsNaN(RectanglePosition.Width) || double.IsNaN(RectanglePosition.Height)) { return; }
-                t.PositionROI.Row1 = (int)RectanglePosition.Margin.Top;
-                t.PositionROI.Col1 = (int)RectanglePosition.Margin.Left;
-                t.PositionROI.Row2 = (int)(RectanglePosition.Margin.Top + RectanglePosition.Height);
-                t.PositionROI.Col2 = (int)(RectanglePosition.Margin.Left + RectanglePosition.Width);
-                selectproi = false;
-                SelectPositionROI.Background = selectproi ? System.Windows.Media.Brushes.Orange : System.Windows.Media.Brushes.Gray;
-            }
-            else if (selectdroi)
-            {
-                _started = false;
-                if (RectangleDimension.Width == 0 || RectangleDimension.Height == 0) { return; }
-                if (double.IsNaN(RectangleDimension.Width) || double.IsNaN(RectangleDimension.Height)) { return; }
-                t.DimensionROI.Row1 = (int)RectangleDimension.Margin.Top;
-                t.DimensionROI.Col1 = (int)RectangleDimension.Margin.Left;
-                t.DimensionROI.Row2 = (int)(RectangleDimension.Margin.Top + RectangleDimension.Height);
-                t.DimensionROI.Col2 = (int)(RectangleDimension.Margin.Left + RectangleDimension.Width);
-                selectdroi = false;
-                SelectDimensionROI.Background = selectdroi ? System.Windows.Media.Brushes.Orange : System.Windows.Media.Brushes.Gray;
+                if (!TryValidateRectRoi(_downPoint, endPoint, out int row1, out int col1, out int row2, out int col2, out error))
+                {
+                    RejectRoi(error);
+                    return;
+                }
 
-            }
+                if (_activeRoi == ActiveRoiTarget.Barcode)
+                {
+                    t.BarCodeROI.Row1 = row1;
+                    t.BarCodeROI.Col1 = col1;
+                    t.BarCodeROI.Row2 = row2;
+                    t.BarCodeROI.Col2 = col2;
+                }
+                else if (_activeRoi == ActiveRoiTarget.Position)
+                {
+                    t.PositionROI.Row1 = row1;
+                    t.PositionROI.Col1 = col1;
+                    t.PositionROI.Row2 = row2;
+                    t.PositionROI.Col2 = col2;
+                }
+                else if (_activeRoi == ActiveRoiTarget.Dimension)
+                {
+                    t.DimensionROI.Row1 = row1;
+                    t.DimensionROI.Col1 = col1;
+                    t.DimensionROI.Row2 = row2;
+                    t.DimensionROI.Col2 = col2;
+                }
 
+                AcceptRoi($"目标={_activeRoi}, 矩形=({row1},{col1})-({row2},{col2})");
+            }
         }
 
 
@@ -791,9 +1954,11 @@ namespace BusbarCompressionSystem.Model.FaraVision
         {
             try
             {
-
-                var t = vml.Main.DataModel.FaraVisionDataModel.Processmodel.tool;
-                // 刷新二维码ROI
+                if (t == null)
+                {
+                    return;
+                }
+                // 刷新二维码ROI（只刷新草稿画布，不触碰共享工具）
                 RectangleBarcode.Margin = new Thickness(t.BarCodeROI.Col1, t.BarCodeROI.Row1, 0, 0);
                 RectangleBarcode.Width = t.BarCodeROI.Col2 - t.BarCodeROI.Col1;
                 RectangleBarcode.Height = t.BarCodeROI.Row2 - t.BarCodeROI.Row1;
@@ -855,17 +2020,69 @@ namespace BusbarCompressionSystem.Model.FaraVision
                     LineMeasureObject2.Y2 = t.MeasureObject2ROI.Row2;
                 }
 
-                if (t.TestMode == TestModes.直线检测 && t.LineDetectROI != null)
+                if (t.LineDetectROI != null)
                 {
-                    LineLineDetect.Visibility = Visibility.Visible;
                     LineLineDetect.X1 = t.LineDetectROI.Col1;
                     LineLineDetect.Y1 = t.LineDetectROI.Row1;
                     LineLineDetect.X2 = t.LineDetectROI.Col2;
                     LineLineDetect.Y2 = t.LineDetectROI.Row2;
+                    if (t.TestMode == TestModes.直线检测)
+                    {
+                        LineLineDetect.Visibility = Visibility.Visible;
+                    }
+                }
+
+                // ROI 行/列属性无 PropertyChanged 通知，重绘叠加框时同步把草稿 ROI 数值刷新到对应只读显示文本框，
+                // 避免界面数字仍显示旧值，或后续误触发旧文本回写。
+                RefreshRoiBoundTextBoxes();
+            }
+            catch (Exception ex)
+            {
+                LogDraftInteraction("ROI_REFRESH", "异常", ex.Message);
+            }
+
+        }
+
+        /// <summary>把草稿中的 ROI 数值刷新到绑定 ROI 子属性的 TextBox（只改界面显示，不写模型）。</summary>
+        private void RefreshRoiBoundTextBoxes()
+        {
+            try
+            {
+                RefreshRoiTextBoxesInElement(this);
+            }
+            catch
+            {
+                // 控件尚未完全实例化时忽略
+            }
+        }
+
+        private static void RefreshRoiTextBoxesInElement(DependencyObject element)
+        {
+            if (element == null)
+            {
+                return;
+            }
+            if (element is TextBox textBox)
+            {
+                var binding = textBox.GetBindingExpression(TextBox.TextProperty);
+                string path = binding?.ParentBinding?.Path?.Path;
+                if (!string.IsNullOrEmpty(path)
+                    && (path.StartsWith("PositionROI.", StringComparison.Ordinal)
+                        || path.StartsWith("BarCodeROI.", StringComparison.Ordinal)
+                        || path.StartsWith("DimensionROI.", StringComparison.Ordinal)
+                        || path.StartsWith("MeasureObject1ROI.", StringComparison.Ordinal)
+                        || path.StartsWith("MeasureObject2ROI.", StringComparison.Ordinal)
+                        || path.StartsWith("LineDetectROI.", StringComparison.Ordinal)))
+                {
+                    binding.UpdateTarget();
                 }
             }
-            catch (Exception ex) { }
 
+            int count = VisualTreeHelper.GetChildrenCount(element);
+            for (int i = 0; i < count; i++)
+            {
+                RefreshRoiTextBoxesInElement(VisualTreeHelper.GetChild(element, i));
+            }
         }
         #endregion
 
@@ -874,36 +2091,55 @@ namespace BusbarCompressionSystem.Model.FaraVision
         int X, Y = 0;
         private void Show_image_ctr_MouseMove(object sender, MouseEventArgs e)
         {
-            if (_started)
-            {
-                var group = show_image_ctr.FindResource("Imageview") as TransformGroup;
-                var transform = group.Children[0] as ScaleTransform;
-                System.Windows.Controls.Image img = sender as System.Windows.Controls.Image;
-                X = Convert.ToInt32(e.GetPosition(show_image_ctr).X);
-                Y = Convert.ToInt32(e.GetPosition(img).Y);
-
-            }
-
-
             try
             {
-                System.Windows.Controls.Image img = sender as System.Windows.Controls.Image;
+                if (show_image_ctr == null || t == null)
+                {
+                    return;
+                }
 
-                X = Convert.ToInt32(e.GetPosition(show_image_ctr).X);
-                Y = Convert.ToInt32(e.GetPosition(img).Y);
-                var t = vml.Main.DataModel.FaraVisionDataModel.Processmodel.tool;
+                var pos = e.GetPosition(show_image_ctr);
+                if (!IsFiniteNumber(pos.X) || !IsFiniteNumber(pos.Y))
+                {
+                    return;
+                }
+                X = (int)pos.X;
+                Y = (int)pos.Y;
                 t.Tposition.X = X;
                 t.Tposition.Y = Y;
 
-                var c = vml.Main.GetPixelData(X, Y);
-                t.TColor = c;
+                DateTime nowUtc = DateTime.UtcNow;
+                if ((nowUtc - _lastPixelProbeUtc).TotalMilliseconds < PixelProbeIntervalMs)
+                {
+                    return;
+                }
+                _lastPixelProbeUtc = nowUtc;
+                // 取色读草稿画布当前图，不读全局旧 ShowBitmapSource
+                var color = vml.Main.GetPixelData(X, Y, GetDraftCanvasBitmapSource());
+                if (color != null)
+                {
+                    t.TColor = color;
+                }
             }
             catch (Exception ex)
             {
-
+                LogDraftInteraction("PIXEL_PROBE", "异常", ex.Message);
             }
+        }
 
+        internal void BeginPositionRoiDrawingForTest()
+        {
+            BeginRoiDrawing(ActiveRoiTarget.Position);
+        }
 
+        internal bool IsRoiGestureActive
+        {
+            get { return _activeRoi != ActiveRoiTarget.None; }
+        }
+
+        internal bool IsPointerCaptureFlagSet
+        {
+            get { return _isPointerCaptured; }
         }
 
 
@@ -911,22 +2147,16 @@ namespace BusbarCompressionSystem.Model.FaraVision
 
         private void ContentControl_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
         {
-            Debug.WriteLine("Left");
             rectange_MouseDown(sender, e);
-
         }
         private void ContentControl_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
         {
-            Debug.WriteLine("mouseup");
             rectange_MouseUp(sender, e);
-
         }
 
         private void ContentControl_MouseMove(object sender, MouseEventArgs e)
         {
-            Debug.WriteLine("mousemove");
             rectange_MouseMove(sender, e);
-
         }
         private void Domousemove(ContentControl img, MouseEventArgs e)
         {
@@ -962,10 +2192,16 @@ namespace BusbarCompressionSystem.Model.FaraVision
         {
             try
             {
-                zoom_all(vml.Main.DataModel.FaraVisionDataModel.Processmodel.ShowBitmapSource.Width, vml.Main.DataModel.FaraVisionDataModel.Processmodel.ShowBitmapSource.Height);
-                //zoom_all(vml.Main.DataModel.FaraVisionDataModel.Processmodel.tool.BitmapSource.Width, vml.Main.DataModel.FaraVisionDataModel.Processmodel.tool.BitmapSource.Height);
+                GetCanvasImageSize(out double w, out double h);
+                if (w > 0 && h > 0)
+                {
+                    zoom_all(w, h);
+                }
             }
-            catch (Exception ex) {; }
+            catch
+            {
+                // 窗口尚未完成布局时跳过缩放
+            }
         }
         public void zoom_all(double w2, double h2)
         {
@@ -999,37 +2235,107 @@ namespace BusbarCompressionSystem.Model.FaraVision
 
         private void SelectPositionROI_Click(object sender, RoutedEventArgs e)
         {
-            if (!EnsureEditable())
-            {
-                return;
-            }
-
-            selectproi = !selectproi;
-
-            SelectPositionROI.Background = selectproi ? System.Windows.Media.Brushes.Orange : System.Windows.Media.Brushes.Gray;
+            BeginRoiDrawing(ActiveRoiTarget.Position);
         }
 
         private void SelectBarcodeROI_Click(object sender, RoutedEventArgs e)
         {
-            if (!EnsureEditable())
-            {
-                return;
-            }
-
-            selectbroi = !selectbroi;
-            SelectBarcodeROI.Background = selectbroi ? System.Windows.Media.Brushes.OrangeRed : System.Windows.Media.Brushes.Gray;
-
+            BeginRoiDrawing(ActiveRoiTarget.Barcode);
         }
 
         /// <summary>
-        /// 打开模型设置前校验模板匹配搜索 ROI 已落盘，口径与 ModelWindow 设基准点一致。
+        /// 打开模型设置前校验模板匹配搜索 ROI：
+        /// 新建模板工具未画过搜索 ROI（默认 0,0-0,0 无效矩形）时，按草稿示教图原尺寸自动补全图默认搜索范围（仅改草稿）；
+        /// 已设过有效 ROI 的已有工具仍走原范围校验，不擅自改动。
         /// </summary>
-        /// <returns>true 表示 PositionROI 有效，可进入模型特征圈选；false 时提示先框选搜索范围。</returns>
-        private bool EnsurePositionRoiForModelSetting()
+        /// <returns>true 表示 PositionROI 有效，可进入模型特征圈选；false 时提示先修正 ROI。</returns>
+        /// <summary>
+        /// 当工具 PositionROI 未设（无效矩形）且示教图尺寸有效时，把给定工具的 PositionROI 补为整图默认搜索矩形。
+        /// 仅作用于传入的工具对象（SettingForm 草稿或 ModelWindow 私有快照），不直接触碰在线工具；已有有效 ROI 不改动。
+        /// </summary>
+        internal static bool TryEnsureDraftDefaultPositionRoi(ToolModel tool, out string errorMessage)
         {
-            if (t?.PositionROI != null && t.PositionROI.IsValidRectangle())
+            errorMessage = string.Empty;
+            if (tool == null)
+            {
+                errorMessage = "当前工具草稿为空，无法默认模板匹配ROI";
+                return false;
+            }
+            if (tool.PositionROI != null && tool.PositionROI.IsValidRectangle())
             {
                 return true;
+            }
+
+            HTuple w = null, h = null;
+            try
+            {
+                if (!MainViewModel.IsValidHalconImage(tool.Image))
+                {
+                    errorMessage = "草稿示教图为空，请先选择示教图";
+                    return false;
+                }
+                HOperatorSet.GetImageSize(tool.Image, out w, out h);
+                int width = w.I, height = h.I;
+                if (width < 5 || height < 5)
+                {
+                    errorMessage = $"草稿示教图尺寸过小（{width}x{height}px），无法默认模板匹配ROI";
+                    return false;
+                }
+
+                if (tool.PositionROI == null)
+                {
+                    tool.PositionROI = new ROI();
+                }
+                tool.PositionROI.Type = ROIType.Rectangle;
+                tool.PositionROI.Row1 = 0;
+                tool.PositionROI.Col1 = 0;
+                tool.PositionROI.Row2 = height - 1;
+                tool.PositionROI.Col2 = width - 1;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                errorMessage = $"默认模板匹配ROI计算失败：{ex.Message}";
+                return false;
+            }
+            finally
+            {
+                w?.Dispose();
+                h?.Dispose();
+            }
+        }
+
+        private bool EnsurePositionRoiForModelSetting()
+        {
+            if (t != null && (t.PositionROI == null || !t.PositionROI.IsValidRectangle()))
+            {
+                if (TryEnsureDraftDefaultPositionRoi(t, out string defaultRoiError))
+                {
+                    refreshrectangle();
+                    LogDraftInteraction("MODEL_OPEN_DEFAULT_ROI", "自动补全图默认搜索范围",
+                        $"Tool{t.Index} 未设模板匹配ROI，草稿默认设为 (0,0)-({t.PositionROI.Row2},{t.PositionROI.Col2})");
+                }
+                else
+                {
+                    NoticeBox.Show(defaultRoiError, "提示", MessageBoxIcon.Warning, true, 6000);
+                    return false;
+                }
+            }
+
+            if (t?.PositionROI != null && t.PositionROI.IsValidRectangle())
+            {
+                GetCanvasImageSize(out double w, out double h);
+                var roi = t.PositionROI;
+                bool inBounds = w <= 0 || h <= 0
+                    || (roi.Row1 >= 0 && roi.Col1 >= 0 && roi.Row2 < h && roi.Col2 < w);
+                if (inBounds)
+                {
+                    return true;
+                }
+                NoticeBox.Show(
+                    $"模板匹配 ROI 超出当前草稿示教图（{w:0}x{h:0} px）范围，请重新框选后再打开模型设置。",
+                    "提示", MessageBoxIcon.Warning, true, 6000);
+                return false;
             }
 
             NoticeBox.Show(
@@ -1103,9 +2409,31 @@ namespace BusbarCompressionSystem.Model.FaraVision
 
             try
             {
-                string shmfilename = $"{vml.Main.DataModel.FaraVisionDataModel.Settingmodel.Prjdir}\\{vml.Main.DataModel.FaraVisionDataModel.Settingmodel.Name}\\Tool{vml.Main.DataModel.FaraVisionDataModel.Processmodel.Tools[vml.Main.DataModel.FaraVisionDataModel.Processmodel.tool.Index - 1].Index}.shm";
-                ModelWindow modelWindow = new ModelWindow(t.Image, shmfilename, t);
-                modelWindow.ShowDialog();
+                FlushPendingTextBindings();
+                string shmfilename = $"{vml.Main.DataModel.FaraVisionDataModel.Settingmodel.Prjdir}\\{vml.Main.DataModel.FaraVisionDataModel.Settingmodel.Name}\\Tool{t.Index}.shm";
+                CancelCurrentRoiDrawing("打开模型设置");
+                ModelWindow modelWindow = new ModelWindow(t.Image, shmfilename, t, _liveTool, HasDraftTeachingImageChange)
+                {
+                    Owner = this
+                };
+                MainWindow mainWindow = Owner as MainWindow
+                    ?? (Owner as Window)?.Owner as MainWindow
+                    ?? Application.Current?.Windows.OfType<MainWindow>().FirstOrDefault();
+                if (mainWindow != null)
+                {
+                    mainWindow.ActiveModelWindow = modelWindow;
+                }
+                try
+                {
+                    modelWindow.ShowDialog();
+                }
+                finally
+                {
+                    if (mainWindow != null && ReferenceEquals(mainWindow.ActiveModelWindow, modelWindow))
+                    {
+                        mainWindow.ActiveModelWindow = null;
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -1119,11 +2447,9 @@ namespace BusbarCompressionSystem.Model.FaraVision
         }
 
         /// <summary>
-        /// 将当前模板匹配工具的偏差、分值和比例参数同步到全部工具。
-        /// ROI、模型文件、基准点和模板定位参考位姿保持各工具独立；源参数无效时停止同步并保留全部工具原值。
+        /// 应用当前工具参数：本轮限制为仅当前工具，不再批量覆盖所有工具的判定阈值。
+        /// 跨工具同步属于高风险批量写参数操作，需另行立项并逐工具确认。
         /// </summary>
-        /// <param name="sender">同步阈值到全部工具按钮。</param>
-        /// <param name="e">WPF 点击事件参数。</param>
         private void ApplyAll_Click(object sender, RoutedEventArgs e)
         {
             if (!EnsureEditable())
@@ -1131,46 +2457,24 @@ namespace BusbarCompressionSystem.Model.FaraVision
                 return;
             }
 
-            if (!EnsureShapeMatchParametersValid("同步阈值"))
+            if (!EnsureShapeMatchParametersValid("应用当前工具参数"))
             {
                 return;
             }
 
-            if (MessageBoxX.Show("是否确定应用并更新所有配置?", "提示", MessageBoxButton.YesNo, MessageBoxIcon.Question, DefaultButton.NoCancel) == MessageBoxResult.Yes)
-            {
-                for (int i = 0; i < vml.Main.DataModel.FaraVisionDataModel.Processmodel.Tools.Count; i++)
-                {
-                    try
-                    {
-                        vml.Main.DataModel.FaraVisionDataModel.Processmodel.Tools[i].MinScore = vml.Main.DataModel.FaraVisionDataModel.Processmodel.tool.MinScore;
-                        vml.Main.DataModel.FaraVisionDataModel.Processmodel.Tools[i].CandidateMinScore = vml.Main.DataModel.FaraVisionDataModel.Processmodel.tool.CandidateMinScore;
-                        vml.Main.DataModel.FaraVisionDataModel.Processmodel.Tools[i].K = vml.Main.DataModel.FaraVisionDataModel.Processmodel.tool.K;
-                        vml.Main.DataModel.FaraVisionDataModel.Processmodel.Tools[i].Allow_X_Delta = vml.Main.DataModel.FaraVisionDataModel.Processmodel.tool.Allow_X_Delta;
-                        vml.Main.DataModel.FaraVisionDataModel.Processmodel.Tools[i].Allow_Y_Delta = vml.Main.DataModel.FaraVisionDataModel.Processmodel.tool.Allow_Y_Delta;
-                        vml.Main.DataModel.FaraVisionDataModel.Processmodel.Tools[i].AllowAngleDelta = vml.Main.DataModel.FaraVisionDataModel.Processmodel.tool.AllowAngleDelta;
-                    }
-                    catch (Exception ex)
-                    {
-                        System.Diagnostics.Debug.WriteLine($"模板匹配参数同步失败：Tool{i + 1}，{ex.Message}");
-                    }
-                }
-            }
+            LogDraftInteraction("APPLY_CURRENT_TOOL", "限制范围", $"仅当前Tool{t?.Index}，不覆盖其他工具");
+            NoticeBox.Show("已限制为当前工具生效，不会覆盖其他工具的阈值与偏差参数；如需保存请点击“保存工程”。",
+                "提示", MessageBoxIcon.Info, true, 5000);
         }
 
         private void SelectDimensionROI_Click(object sender, RoutedEventArgs e)
         {
-            if (!EnsureEditable())
-            {
-                return;
-            }
-
-            selectdroi = !selectdroi;
-            SelectDimensionROI.Background = selectdroi ? System.Windows.Media.Brushes.Orange : System.Windows.Media.Brushes.Gray;
+            BeginRoiDrawing(ActiveRoiTarget.Dimension);
         }
 
         private void DimensionApply_Click(object sender, RoutedEventArgs e)
         {
-            int area = vml.Main.CoculateDimension(vml.Main.DataModel.FaraVisionDataModel.Processmodel.tool.Image, vml.Main.DataModel.FaraVisionDataModel.Processmodel.tool, vml.Main.DataModel.FaraVisionDataModel.Settingmodel.HWindow, true);
+            int area = vml.Main.CoculateDimension(t.Image, t, vml.Main.DataModel.FaraVisionDataModel.Settingmodel.HWindow, true);
             NoticeBox.Show($"识别面积大小:{area}", "提示", MessageBoxIcon.Info, true, 10000);
         }
 
@@ -1210,7 +2514,7 @@ namespace BusbarCompressionSystem.Model.FaraVision
                     HOperatorSet.ReadImage(out image, filename);
                     
                     // 计算面积
-                    int area = vml.Main.CoculateDimension(image, vml.Main.DataModel.FaraVisionDataModel.Processmodel.tool, vml.Main.DataModel.FaraVisionDataModel.Settingmodel.HWindow, true);
+                    int area = vml.Main.CoculateDimension(image, t, vml.Main.DataModel.FaraVisionDataModel.Settingmodel.HWindow, true);
                     NoticeBox.Show($"识别面积大小:{area}", "提示", MessageBoxIcon.Info, true, 10000);
                     
                     // 释放图像资源
@@ -1227,44 +2531,12 @@ namespace BusbarCompressionSystem.Model.FaraVision
 
         private void SelectMeasureObject1ROI_Click(object sender, RoutedEventArgs e)
         {
-            if (!EnsureEditable())
-            {
-                return;
-            }
-
-            selectmeasureobject1roi = !selectmeasureobject1roi;
-            SelectMeasureObject1ROI.Background = selectmeasureobject1roi ? System.Windows.Media.Brushes.Lime : System.Windows.Media.Brushes.Gray;
-
-            // 根据当前测量类型确定ROI类型（由MeasureType_SelectionChanged统一管理）
-            if (selectmeasureobject1roi)
-            {
-                selectmeasureobject2roi = false;
-                SelectMeasureObject2ROI.Background = System.Windows.Media.Brushes.Gray;
-                _lineDrawingInProgress = false;  // 重置线段绘制状态
-                _circleDrawingInProgress = false;  // 重置圆形绘制状态
-                _isFirstCircleClick = true;  // 重置圆形点击状态
-            }
+            BeginRoiDrawing(ActiveRoiTarget.MeasureObject1);
         }
 
         private void SelectMeasureObject2ROI_Click(object sender, RoutedEventArgs e)
         {
-            if (!EnsureEditable())
-            {
-                return;
-            }
-
-            selectmeasureobject2roi = !selectmeasureobject2roi;
-            SelectMeasureObject2ROI.Background = selectmeasureobject2roi ? System.Windows.Media.Brushes.Cyan : System.Windows.Media.Brushes.Gray;
-
-            // 根据当前测量类型确定ROI类型（由MeasureType_SelectionChanged统一管理）
-            if (selectmeasureobject2roi)
-            {
-                selectmeasureobject1roi = false;
-                SelectMeasureObject1ROI.Background = System.Windows.Media.Brushes.Gray;
-                _lineDrawingInProgress = false;  // 重置线段绘制状态
-                _circleDrawingInProgress = false;  // 重置圆形绘制状态
-                _isFirstCircleClick = true;  // 重置圆形点击状态
-            }
+            BeginRoiDrawing(ActiveRoiTarget.MeasureObject2);
         }
 
         /// <summary>
@@ -2195,73 +3467,10 @@ namespace BusbarCompressionSystem.Model.FaraVision
         /// </summary>
         /// <param name="filename">图片文件完整路径（支持.jpg格式）</param>
         /// <returns>成功返回true，失败时弹出错误提示并返回false</returns>
+        /// <summary>兼容旧私有入口：统一走安全的草稿选图流程（正式 ToolN.jpg 仅保存/发布时替换）。</summary>
         private bool LoadAndConvertImage(string filename)
         {
-            try
-            {
-                // 1. 加载HALCON图像到工具模型
-                t.Image?.Dispose();
-                HOperatorSet.GenEmptyObj(out t.Image);
-                HOperatorSet.ReadImage(out t.Image, filename);
-
-                // 2. 转换为缩略图和原图的BitmapSource
-                HObject reducedImage = null;
-                Bitmap bmpReduced = null;
-                Bitmap bmpOriginal = null;
-                
-                try
-                {
-                    // 生成缩略图
-                    reducedImage = vml.Main.GetReducedImage(
-                        vml.Main.DataModel.FaraVisionDataModel.Settingmodel.ImageSize,
-                        vml.Main.DataModel.FaraVisionDataModel.Settingmodel.ImageSize,
-                        t.Image);
-                    
-                    // 转换为Bitmap
-                    Hobject2Bitmap.HobjectToBitmap24(reducedImage, out bmpReduced);
-                    Hobject2Bitmap.HobjectToBitmap24(t.Image, out bmpOriginal);
-
-                    // 3. 更新CurrentBitmapSource（缩略图）
-                    IntPtr hBitmap1 = bmpReduced.GetHbitmap();
-                    try
-                    {
-                        vml.Main.DataModel.FaraVisionDataModel.Processmodel.tool.CurrentBitmapSource = null;
-                        vml.Main.DataModel.FaraVisionDataModel.Processmodel.tool.CurrentBitmapSource = 
-                            Imaging.CreateBitmapSourceFromHBitmap(hBitmap1, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
-                    }
-                    finally
-                    {
-                        DeleteObject(hBitmap1);
-                    }
-
-                    // 4. 更新ShowBitmapSource（原图）
-                    IntPtr hBitmap2 = bmpOriginal.GetHbitmap();
-                    try
-                    {
-                        vml.Main.DataModel.FaraVisionDataModel.Processmodel.ShowBitmapSource = null;
-                        vml.Main.DataModel.FaraVisionDataModel.Processmodel.ShowBitmapSource = 
-                            Imaging.CreateBitmapSourceFromHBitmap(hBitmap2, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
-                    }
-                    finally
-                    {
-                        DeleteObject(hBitmap2);
-                    }
-
-                    return true;
-                }
-                finally
-                {
-                    // 清理临时资源
-                    reducedImage?.Dispose();
-                    bmpReduced?.Dispose();
-                    bmpOriginal?.Dispose();
-                }
-            }
-            catch (Exception ex)
-            {
-                NoticeBox.Show($"图片加载失败: {ex.Message}", "错误", MessageBoxIcon.Error, true, 5000);
-                return false;
-            }
+            return SelectTeachingImageForDraft(filename, true);
         }
 
         /// <summary>
@@ -2304,6 +3513,7 @@ namespace BusbarCompressionSystem.Model.FaraVision
             _lineDrawingInProgress = false;
             _circleDrawingInProgress = false;
             _isFirstCircleClick = true;
+            _isFirstLineClick = true;
             
             // 恢复按钮背景色
             SelectBarcodeROI.Background = System.Windows.Media.Brushes.Gray;
@@ -2313,8 +3523,10 @@ namespace BusbarCompressionSystem.Model.FaraVision
             SelectMeasureObject2ROI.Background = System.Windows.Media.Brushes.Gray;
             SelectLineDetectROI.Background = System.Windows.Media.Brushes.Gray;
             
-            // 清理临时预览控件
+            // 清理临时预览控件和单一活动绘制目标
             RemoveCirclePreview();
+            _activeRoi = ActiveRoiTarget.None;
+            UpdateDraftStatusText();
         }
 
         #endregion
@@ -2359,27 +3571,7 @@ namespace BusbarCompressionSystem.Model.FaraVision
         /// </summary>
         private void SelectLineDetectROI_Click(object sender, RoutedEventArgs e)
         {
-            if (!EnsureEditable())
-            {
-                return;
-            }
-
-            selectlinedetectroi = !selectlinedetectroi;
-            SelectLineDetectROI.Background = selectlinedetectroi
-                ? System.Windows.Media.Brushes.Gold
-                : System.Windows.Media.Brushes.Gray;
-
-            if (selectlinedetectroi)
-            {
-                selectmeasureobject1roi = false;
-                selectmeasureobject2roi = false;
-                SelectMeasureObject1ROI.Background = System.Windows.Media.Brushes.Gray;
-                SelectMeasureObject2ROI.Background = System.Windows.Media.Brushes.Gray;
-                t.LineDetectROI.Type = ROIType.Line;
-                _lineDrawingInProgress = false;
-                _circleDrawingInProgress = false;
-                _isFirstCircleClick = true;
-            }
+            BeginRoiDrawing(ActiveRoiTarget.LineDetect);
         }
 
         /// <summary>

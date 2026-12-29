@@ -15,6 +15,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Interop;
 using System.Windows.Media.Imaging;
 using System.Windows;
@@ -29,6 +30,16 @@ namespace BusbarCompressionSystem.ViewModel
         // 运行态日志节流：避免相机回调高频导致日志刷屏（尤其在无产品/空跑时）
         private readonly object _cameraReceiveLogLock = new object();
         private DateTime[] _lastCameraReceiveLogUtc = new DateTime[6]; // 1..5使用
+
+        // 相机帧所有权与 AOI UI 队列诊断：
+        // - 触发模式帧由相机回调交给订阅者，UI 任务 finally 释放；相机不再释放已交接帧。
+        // - 生产帧（C4/C5 的 AOI 检测）逐帧按触发顺序执行，绝不静默丢弃；
+        //   仅显示刷新在队列积压时合并，且回包/报工顺序保持原样。
+        private int _aoiPendingFrameCount;
+        private DateTime _lastAoiQueueLogUtc;
+        private DateTime _lastAoiDisplayMergeLogUtc;
+        private const int AoiQueueBacklogThreshold = 2;
+        private const int AoiQueueLogIntervalMs = 1000;
 
         private void LogCameraReceiveThrottled(int cameraIndex, bool onlyWhenExpectingShot)
         {
@@ -73,6 +84,198 @@ namespace BusbarCompressionSystem.ViewModel
             }
 
             writeLog($"相机->视觉:接收照片(C{cameraIndex})", false);
+        }
+
+        /// <summary>
+        /// 记录 AOI UI 队列积压与排队延迟。仅做节流日志，不改变生产帧执行顺序。
+        /// </summary>
+        private void LogAoiQueueState(int cameraId, MyEventArgs args, Stopwatch queueWatch, int pendingFrames)
+        {
+            if (pendingFrames <= AoiQueueBacklogThreshold && queueWatch.ElapsedMilliseconds < 200)
+            {
+                return;
+            }
+
+            DateTime nowUtc = DateTime.UtcNow;
+            bool shouldLog;
+            lock (_cameraReceiveLogLock)
+            {
+                shouldLog = (nowUtc - _lastAoiQueueLogUtc).TotalMilliseconds >= AoiQueueLogIntervalMs;
+                if (shouldLog)
+                {
+                    _lastAoiQueueLogUtc = nowUtc;
+                }
+            }
+
+            if (!shouldLog)
+            {
+                return;
+            }
+
+            string detail = $"CameraID={cameraId} FrameId={args?.FrameId} QueueMs={queueWatch.ElapsedMilliseconds} PendingFrames={pendingFrames} {args?.DiagnosticContext}";
+            writePerfLog("CAMERA", "AOI_QUEUE_BACKLOG", "AOI界面队列积压，生产帧按序执行不丢弃", queueWatch.ElapsedMilliseconds, detail);
+            writeLog($"[AOI队列积压] {detail}", false);
+        }
+
+        /// <summary>
+        /// 将已交接所有权的 AOI 生产帧排到 UI 线程。
+        /// 帧按相机回调到达顺序进入单一 Dispatcher 队列；积压只告警，不合并生产检测帧。
+        /// </summary>
+        private void EnqueueAoiFrame(int cameraId, MyEventArgs args, Stopwatch queueWatch)
+        {
+            HObject ownedFrame = args?.Image;
+            int frameHeight = args?.Height ?? 0;
+            int frameWidth = args?.Width ?? 0;
+            string frameCommand = DataModel.FaraVisionDataModel.Processmodel.RCMD;
+            string frameProductSn = DataModel.Processmodel.TakePhotoTestMode2?.Productinfo?.SN;
+            int pending = Interlocked.Increment(ref _aoiPendingFrameCount);
+            bool ownershipTransferred = false;
+            try
+            {
+                LogAoiQueueState(cameraId, args, queueWatch, pending);
+                Action processFrame = () =>
+                {
+                    try
+                    {
+                        writeLog($"相机->视觉:AOI界面处理开始(C{cameraId}) QueueMs={queueWatch.ElapsedMilliseconds} PendingFrames={Interlocked.CompareExchange(ref _aoiPendingFrameCount, 0, 0)} {args?.DiagnosticContext}", false);
+                        OnReceiveProcessAOI(ownedFrame, frameHeight, frameWidth, frameCommand, frameProductSn);
+                    }
+                    catch (Exception ex)
+                    {
+                        writeLog($"[AOI] 界面处理异常(C{cameraId}) FrameId={args?.FrameId} {ex}", true);
+                    }
+                    finally
+                    {
+                        // 触发模式帧所有权归本 UI 任务；处理完成后统一释放，
+                        // 无论检测是否异常，都不让下一帧或留底访问已释放对象。
+                        ownedFrame?.Dispose();
+                        Interlocked.Decrement(ref _aoiPendingFrameCount);
+                    }
+                };
+
+                System.Windows.Threading.Dispatcher dispatcher = Application.Current?.Dispatcher;
+                if (dispatcher == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
+                {
+                    throw new InvalidOperationException("AOI 界面调度器已停止，无法接收生产帧");
+                }
+
+                dispatcher.BeginInvoke(processFrame);
+                ownershipTransferred = true;
+            }
+            catch (Exception ex)
+            {
+                writeLog($"[AOI] 入队异常(C{cameraId}) FrameId={args?.FrameId} {ex}", true);
+            }
+            finally
+            {
+                if (!ownershipTransferred)
+                {
+                    ownedFrame?.Dispose();
+                    Interlocked.Decrement(ref _aoiPendingFrameCount);
+                }
+            }
+        }
+
+        /// <summary>
+        /// 把触发帧排到 UI 线程显示，随后后台保存原图；只有 SaveImage 正常完成后才置拍照完成标志。
+        /// 入队或保存失败时帧由收尾任务释放，既有拍照等待超时判定沿用现有流程。
+        /// </summary>
+        /// <param name="cameraId">拍照留底相机序号 1 至 3。</param>
+        /// <param name="args">相机交接帧与原始尺寸。</param>
+        /// <param name="displayWindow">当前相机的留底预览窗口。</param>
+        private void EnqueuePhotoArchiveFrame(int cameraId, MyEventArgs args, HWindow displayWindow)
+        {
+            HObject ownedFrame = args?.Image;
+            int frameHeight = args?.Height ?? 0;
+            int frameWidth = args?.Width ?? 0;
+            Productinfo productInfo = DataModel.Processmodel.TakePhotoTestModel.Productinfo;
+            string sn = productInfo?.SN;
+            string workOrderCode = productInfo?.WOCODE;
+            string partNoId = productInfo?.PartNOID;
+            try
+            {
+                System.Windows.Threading.Dispatcher dispatcher = Application.Current?.Dispatcher;
+                if (dispatcher == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
+                {
+                    throw new InvalidOperationException("拍照留底界面调度器已停止");
+                }
+                var completion = new TaskCompletionSource<bool>();
+                var operation = dispatcher.BeginInvoke(new Action(() =>
+                {
+                    try
+                    {
+                        OnReceiveProcess(displayWindow, ownedFrame, frameHeight, frameWidth, cameraId);
+                        Task saveTask = Task.Run(() => SaveImage(
+                            ownedFrame, sn, workOrderCode, partNoId, "拍照留底", cameraId, "OK"));
+                        saveTask.ContinueWith(task =>
+                        {
+                            try
+                            {
+                                if (task.IsFaulted)
+                                {
+                                    Exception saveError = task.Exception?.GetBaseException()
+                                        ?? new IOException("拍照留底后台存图失败");
+                                    writeLog($"[拍照留底] C{cameraId} SN={sn} 存图失败：{saveError}", true);
+                                    completion.TrySetException(saveError);
+                                    return;
+                                }
+
+                                if (task.IsCanceled)
+                                {
+                                    completion.TrySetCanceled();
+                                    return;
+                                }
+
+                                SetPhotoArchiveFinished(cameraId);
+                                completion.TrySetResult(true);
+                            }
+                            finally
+                            {
+                                ownedFrame?.Dispose();
+                            }
+                        }, TaskScheduler.Default);
+                    }
+                    catch (Exception ex)
+                    {
+                        writeLog($"[拍照留底] C{cameraId} FrameId={args?.FrameId} 显示或留底失败：{ex}", true);
+                        completion.TrySetException(ex);
+                        ownedFrame?.Dispose();
+                    }
+                }));
+                _ = completion.Task.ContinueWith(task =>
+                {
+                    if (task.IsFaulted)
+                    {
+                        writeLog($"[拍照留底] C{cameraId} 任务失败：{task.Exception?.GetBaseException()}", true);
+                    }
+                    else if (task.IsCanceled)
+                    {
+                        writeLog($"[拍照留底] C{cameraId} 任务取消，拍照完成标志保持原状态", true);
+                    }
+                }, TaskScheduler.Default);
+                _ = operation.Task.ContinueWith(task =>
+                {
+                    if (task.IsCanceled || task.IsFaulted)
+                    {
+                        writeLog($"[拍照留底] C{cameraId} Dispatcher 未执行，完成标志保持原状态");
+                    }
+                }, TaskScheduler.Default);
+            }
+            catch (Exception ex)
+            {
+                ownedFrame?.Dispose();
+                writeLog($"[拍照留底] C{cameraId} 入队失败：{ex}", true);
+            }
+        }
+
+        private void SetPhotoArchiveFinished(int cameraId)
+        {
+            switch (cameraId)
+            {
+                case 1: DataModel.Settingmodel.camedata1.CameraModel.finished = true; break;
+                case 2: DataModel.Settingmodel.camedata2.CameraModel.finished = true; break;
+                case 3: DataModel.Settingmodel.camedata3.CameraModel.finished = true; break;
+            }
         }
 
         #region 相机初始化
@@ -122,7 +325,7 @@ namespace BusbarCompressionSystem.ViewModel
         /// </summary>
         /// <remarks>
         /// 订阅5个相机的图像接收事件：
-        /// - 相机1-3：拍照留底工位使用，接收到图像后保存并设置完成标志
+        /// - 相机1-3：拍照留底工位使用，图像保存成功后设置完成标志
         /// - 相机4：AOI外观检测工位使用，接收到图像后进行视觉识别
         /// - 相机5：预留相机（如有需要）
         /// 
@@ -157,102 +360,45 @@ namespace BusbarCompressionSystem.ViewModel
 
         private void OnCamera1Receive(object sender, EventArgs e)
         {
-
             try
             {
                 LogCameraReceiveThrottled(1, onlyWhenExpectingShot: true);
-
-                MyEventArgs myEventArgs = e as MyEventArgs;
-                Productinfo productInfo = DataModel.Processmodel.TakePhotoTestModel.Productinfo;
-                string sn = productInfo?.SN;
-                string workOrderCode = productInfo?.WOCODE;
-                string partNoId = productInfo?.PartNOID;
-
-                App.Current.Dispatcher.BeginInvoke(new Action(() =>
-                {
-                    OnReceiveProcess(DataModel.Settingmodel.HWindow1, myEventArgs.Image, myEventArgs.Height, myEventArgs.Width, 1);
-                    SaveImage(myEventArgs.Image, sn, workOrderCode, partNoId, "拍照留底", 1, "OK");
-                    DataModel.Settingmodel.camedata1.CameraModel.finished = true;
-
-                    GC.Collect();
-                }));
-
+                EnqueuePhotoArchiveFrame(1, e as MyEventArgs, DataModel.Settingmodel.HWindow1);
             }
             catch (Exception ex)
             {
-                // writeError($"[{DataModel.Processmodel.RCMD}]识别错误:{ex.ToString()}");
+                writeLog($"[拍照留底] C1 入队异常：{ex}", true);
             }
         }
+
         private void OnCamera2Receive(object sender, EventArgs e)
         {
-
             try
             {
                 LogCameraReceiveThrottled(2, onlyWhenExpectingShot: true);
-
-                MyEventArgs myEventArgs = e as MyEventArgs;
-                Productinfo productInfo = DataModel.Processmodel.TakePhotoTestModel.Productinfo;
-                string sn = productInfo?.SN;
-                string workOrderCode = productInfo?.WOCODE;
-                string partNoId = productInfo?.PartNOID;
-
-                App.Current.Dispatcher.BeginInvoke(new Action(() =>
-                {
-                    OnReceiveProcess(DataModel.Settingmodel.HWindow2, myEventArgs.Image, myEventArgs.Height, myEventArgs.Width, 2);
-                    SaveImage(myEventArgs.Image, sn, workOrderCode, partNoId, "拍照留底", 2, "OK");
-                    DataModel.Settingmodel.camedata2.CameraModel.finished = true;
-
-                    GC.Collect();
-                }));
-
+                EnqueuePhotoArchiveFrame(2, e as MyEventArgs, DataModel.Settingmodel.HWindow2);
             }
             catch (Exception ex)
             {
-                // writeError($"[{DataModel.Processmodel.RCMD}]识别错误:{ex.ToString()}");
+                writeLog($"[拍照留底] C2 入队异常：{ex}", true);
             }
         }
 
         /// <summary>
         /// 相机3图像接收事件处理函数（拍照留底工位）。
+        /// 帧所有权由相机回调交接，UI 任务显示、留底完成后释放同一帧；
+        /// 显示转换图单独释放，不再释放调用方原图，也不再每帧强制 GC。
         /// </summary>
-        /// <remarks>
-        /// 处理流程：
-        /// 1. 接收相机3传来的图像数据（MyEventArgs包含图像、宽度、高度）
-        /// 2. 在UI线程中显示图像到HWindow3窗口
-        /// 3. 保存图像到本地文件系统（文件名包含SN、工位、相机编号）
-        /// 4. 设置相机3完成标志位（finished = true）
-        /// 5. 触发垃圾回收释放内存
-        /// 
-        /// 调用时机：
-        /// - 相机3执行软触发拍照后，图像采集完成时自动触发
-        /// - 在 TakePhoto1Process() 中会轮询检查此完成标志位
-        /// 
-        /// 注意：
-        /// - 此方法在相机回调线程中执行，需要通过Dispatcher切换到UI线程操作界面
-        /// </remarks>
         private void OnCamera3Receive(object sender, EventArgs e)
         {
             try
             {
                 LogCameraReceiveThrottled(3, onlyWhenExpectingShot: true);
-
-                MyEventArgs myEventArgs = e as MyEventArgs;
-                Productinfo productInfo = DataModel.Processmodel.TakePhotoTestModel.Productinfo;
-                string sn = productInfo?.SN;
-                string workOrderCode = productInfo?.WOCODE;
-                string partNoId = productInfo?.PartNOID;
-
-                App.Current.Dispatcher.BeginInvoke(new Action(() =>
-                {
-                    OnReceiveProcess(DataModel.Settingmodel.HWindow3, myEventArgs.Image, myEventArgs.Height, myEventArgs.Width, 3);
-                    SaveImage(myEventArgs.Image, sn, workOrderCode, partNoId, "拍照留底", 3, "OK");
-                    DataModel.Settingmodel.camedata3.CameraModel.finished = true;
-                    GC.Collect();
-                }));
+                EnqueuePhotoArchiveFrame(3, e as MyEventArgs, DataModel.Settingmodel.HWindow3);
             }
             catch (Exception ex)
             {
-                // writeError($"[{DataModel.Processmodel.RCMD}]识别错误:{ex.ToString()}");
+                writeLog($"[拍照留底] C3 入队异常：{ex}", true);
             }
         }
 
@@ -262,80 +408,37 @@ namespace BusbarCompressionSystem.ViewModel
         /// <param name="e">图像及收帧时的诊断上下文。</param>
         private void OnCamera4Receive(object sender, EventArgs e)
         {
-
             try
             {
                 LogCameraReceiveThrottled(4, onlyWhenExpectingShot: false);
-
                 MyEventArgs myEventArgs = e as MyEventArgs;
                 Stopwatch queueWatch = Stopwatch.StartNew();
                 writeLog($"相机->视觉:AOI图像入队(C4) {myEventArgs?.DiagnosticContext}", false);
-                App.Current.Dispatcher.BeginInvoke(new Action(() =>
-                {
-                    writeLog($"相机->视觉:AOI界面处理开始(C4) QueueMs={queueWatch.ElapsedMilliseconds} {myEventArgs?.DiagnosticContext}", false);
-                    //#region 仅保存照片
-                    //OnReceiveProcess(DataModel.Settingmodel.HWindow4, myEventArgs.Image, myEventArgs.Height, myEventArgs.Width, 4);
-                    //SaveImage(myEventArgs.Image, DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN, "外观检测", 1, "OK");
-                    //SendMsgRobot("OK");
-                    //#endregion
-
-
-                    #region AOI识别
-                    //OnReceiveProcessAOI(DataModel.Settingmodel.HWindow4, myEventArgs.Image, myEventArgs.Height, myEventArgs.Width, 4);
-                    OnReceiveProcessAOI(myEventArgs.Image, myEventArgs.Height, myEventArgs.Width);
-
-                    #endregion
-
-                    GC.Collect();
-                }));
-
+                EnqueueAoiFrame(4, myEventArgs, queueWatch);
             }
             catch (Exception ex)
             {
+                (e as MyEventArgs)?.Image?.Dispose();
                 writeLog($"相机->视觉:AOI图像入队异常(C4) {(e as MyEventArgs)?.DiagnosticContext} Exception={ex}", false);
             }
         }
+
         /// <summary>接收 C5 的 AOI 图像，记录收图上下文和界面排队耗时后交给检测流程。</summary>
         /// <param name="sender">C5 相机实例。</param>
         /// <param name="e">图像及收帧时的诊断上下文。</param>
         private void OnCamera5Receive(object sender, EventArgs e)
         {
-
             try
             {
                 LogCameraReceiveThrottled(5, onlyWhenExpectingShot: false);
                 MyEventArgs myEventArgs = e as MyEventArgs;
                 Stopwatch queueWatch = Stopwatch.StartNew();
                 writeLog($"相机->视觉:AOI图像入队(C5) {myEventArgs?.DiagnosticContext}", false);
-                App.Current.Dispatcher.BeginInvoke(new Action(() =>
-                {
-                    writeLog($"相机->视觉:AOI界面处理开始(C5) QueueMs={queueWatch.ElapsedMilliseconds} {myEventArgs?.DiagnosticContext}", false);
-                    //#region 仅保存照片
-                    //OnReceiveProcess(DataModel.Settingmodel.HWindow4, myEventArgs.Image, myEventArgs.Height, myEventArgs.Width, 5);
-                    //SaveImage(myEventArgs.Image, DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN, "外观检测", 1, "OK");
-
-                    //if (DataModel.Processmodel.CMD == "A5")
-                    //{
-                    //    DateTime dt = DateTime.Now;
-                    //    updatetakephoto2(DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN, true, dt);
-                    //    sqlite.UpdateTakePhoto2(
-                    //        DataModel.Processmodel.TakePhotoTestMode2.Productinfo.WOCODE,
-                    //        DataModel.Processmodel.TakePhotoTestMode2.Productinfo.PartNOID,
-                    //        DataModel.Processmodel.TakePhotoTestMode2.Productinfo.SN,
-                    //        true);
-                    //}
-                    //SendMsgRobot("OK");
-                    //#endregion
-
-                    #region AOI识别
-                    OnReceiveProcessAOI(myEventArgs.Image, myEventArgs.Height, myEventArgs.Width);
-                    #endregion
-
-                    GC.Collect();
-                }));
+                EnqueueAoiFrame(5, myEventArgs, queueWatch);
             }
             catch (Exception ex)
             {
+                (e as MyEventArgs)?.Image?.Dispose();
                 writeLog($"相机->视觉:AOI图像入队异常(C5) {(e as MyEventArgs)?.DiagnosticContext} Exception={ex}", false);
             }
         }
@@ -350,33 +453,29 @@ namespace BusbarCompressionSystem.ViewModel
         /// <param name="W">图像宽度（像素）</param>
         /// <param name="Index">相机编号（1-5）</param>
         /// <remarks>
-        /// 处理流程：
-        /// 1. 检查图像通道数（CountChannels）
-        /// 2. 如果是单通道灰度图，转换为三通道RGB图（Compose3）
-        /// 3. 清空显示窗口（ClearWindow）
-        /// 4. 在窗口中显示图像（DispObj）
-        /// 
-        /// 用途：
-        /// - 拍照留底工位的三个相机（1-3）接收图像后调用
-        /// - 仅用于图像显示，不进行视觉识别
-        /// 
-        /// 注意：
-        /// - 单通道图像会被转换为三通道后释放原图像，避免内存泄漏
+        /// 所有权：只显示、不释放调用方传入的 Image；留底由 EnqueuePhotoArchiveFrame
+        /// 在 SaveImage 之后统一释放。单通道显示所需的 Compose3 转换图作为本方法局部对象，
+        /// DispObj 后立即在 finally 释放，不再误释放调用方原图。
         /// </remarks>
         public void OnReceiveProcess(HWindow hwindow, HObject Image, int H, int W, int Index)
         {
-            #region 图片接收
-            //Image
-            HOperatorSet.CountChannels(Image, out var channels);
-            if (channels == 1)
+            HObject displayImage = Image;
+            HObject convertedImage = null;
+            try
             {
-                HOperatorSet.Compose3(Image, Image, Image, out var multiChannelImage);
-                Image.Dispose();
-                Image = multiChannelImage;
+                HOperatorSet.CountChannels(Image, out var channels);
+                if (channels == 1)
+                {
+                    HOperatorSet.Compose3(Image, Image, Image, out convertedImage);
+                    displayImage = convertedImage;
+                }
+                hwindow.ClearWindow();
+                hwindow.DispObj(displayImage);
             }
-            hwindow.ClearWindow();
-            hwindow.DispObj(Image);
-            #endregion
+            finally
+            {
+                convertedImage?.Dispose();
+            }
         }
 
         /// <summary>
@@ -408,21 +507,39 @@ namespace BusbarCompressionSystem.ViewModel
         /// 注意：
         /// - 此方法包含复杂的视觉算法，执行时间较长（通常几百毫秒）
         /// - 需要在UI线程中执行，以便更新界面显示
-        /// - 下一帧处理前等待上一批存图结束；保存失败记录后继续，尺寸测量落盘复测仍在判定前完成
+        /// - 存图交给后台有序批次，UI 线程不等待磁盘写入；尺寸测量落盘复测仍在判定前完成
         /// </remarks>
-        public void OnReceiveProcessAOI(HObject Image, int H, int W)
+        /// <summary>
+        /// 按收帧快照的指令与产品 SN 执行一帧 AOI；直接调用兼容既有当前上下文默认值。
+        /// 归档上下文只用于帧日志和图片归档，判定及回包沿用现有工具与 PLC 流程。
+        /// </summary>
+        /// <param name="Image">当前 AOI 帧；所有权由调用方持有并在 UI 任务结束后释放。</param>
+        /// <param name="H">相机帧高，单位 px。</param>
+        /// <param name="W">相机帧宽，单位 px。</param>
+        /// <param name="receivedCommand">收帧时锁定的拍照指令，null 时读当前指令。</param>
+        /// <param name="receivedProductSn">收帧时锁定的产品 SN，null 时读当前产品。</param>
+        public void OnReceiveProcessAOI(HObject Image, int H, int W, string receivedCommand = null, string receivedProductSn = null)
         {
+            if (Image == null)
+            {
+                return;
+            }
+
+            // 发布候选统一在本帧入口且早于任何工具检测切换：下一帧 AOI 使用已发布新模型；失败保留旧版。
+            ApplyPendingAoiPublishedModels();
             if (_aoiImageSavingStopped)
             {
                 return;
             }
 
-            WaitForAoiImageSave("下一帧处理");
+            var frameWatch = Stopwatch.StartNew();
             var imageBatch = new AoiImageSaveBatch
             {
-                Command = DataModel.FaraVisionDataModel.Processmodel.RCMD,
-                ProductSn = DataModel.Processmodel.TakePhotoTestMode2?.Productinfo?.SN
+                Command = receivedCommand ?? DataModel.FaraVisionDataModel.Processmodel.RCMD,
+                ProductSn = receivedProductSn ?? DataModel.Processmodel.TakePhotoTestMode2?.Productinfo?.SN
             };
+            string frameCommand = imageBatch.Command;
+            string frameProductSn = imageBatch.ProductSn;
             HObject convertedImage = null;
             try
             {
@@ -437,9 +554,29 @@ namespace BusbarCompressionSystem.ViewModel
                 }
 
                 HWindow hwindow = DataModel.FaraVisionDataModel.Settingmodel.HWindow;
-                hwindow.ClearWindow();
-                //hwindow.SetPart(0, 0, H - 1, W - 1);
-                hwindow.DispObj(Image);
+                // 积压时仅合并显示刷新，检测与留底仍逐帧执行，不改变回包/报工顺序。
+                int pendingFrames = Interlocked.CompareExchange(ref _aoiPendingFrameCount, 0, 0);
+                if (pendingFrames <= AoiQueueBacklogThreshold)
+                {
+                    hwindow.ClearWindow();
+                    hwindow.DispObj(Image);
+                }
+                else
+                {
+                    bool shouldLogMerge;
+                    lock (_cameraReceiveLogLock)
+                    {
+                        shouldLogMerge = (DateTime.UtcNow - _lastAoiDisplayMergeLogUtc).TotalMilliseconds >= AoiQueueLogIntervalMs;
+                        if (shouldLogMerge)
+                        {
+                            _lastAoiDisplayMergeLogUtc = DateTime.UtcNow;
+                        }
+                    }
+                    if (shouldLogMerge)
+                    {
+                        writePerfLog("CAMERA", "AOI_DISPLAY_MERGED", "AOI队列积压，仅合并显示刷新并保留逐帧检测", null, $"PendingFrames={pendingFrames} Command={frameCommand}");
+                    }
+                }
                 ResetLocatorCorrectionState();
                 string currentRcmd = imageBatch.Command;
                 int judgingToolCount = DataModel.FaraVisionDataModel.Processmodel.Tools.Count(t => t.Command == currentRcmd && IsJudgingTool(t));
@@ -485,10 +622,11 @@ namespace BusbarCompressionSystem.ViewModel
                         DataModel.FaraVisionDataModel.Processmodel.ToolIndex = i + 1;
                         ToolModel tool = DataModel.FaraVisionDataModel.Processmodel.Tools[i];
                         string templateMatchTraceDetail = string.Empty;
-                        Bitmap bmp;
+                        Bitmap bmp = null;
+                        HObject dst = null;
                         try
                         {
-                            var dst = GetReducedImage(DataModel.FaraVisionDataModel.Settingmodel.ImageSize, DataModel.FaraVisionDataModel.Settingmodel.ImageSize, Image);
+                            dst = GetReducedImage(DataModel.FaraVisionDataModel.Settingmodel.ImageSize, DataModel.FaraVisionDataModel.Settingmodel.ImageSize, Image);
                             Hobject2Bitmap.HobjectToBitmap24(dst, out bmp);
                             // 修复GDI句柄泄漏：GetHbitmap()创建的句柄需要手动释放
                             IntPtr hBitmap = bmp.GetHbitmap();
@@ -501,11 +639,16 @@ namespace BusbarCompressionSystem.ViewModel
                             {
                                 DeleteObject(hBitmap); // 释放GDI句柄
                             }
+                        }
+                        catch (Exception e)
+                        {
+                            writePerfLog("AOI", "TOOL_THUMBNAIL", "工具缩略图准备失败，不影响检测与归档", null, $"Tool{tool.Index} {e.Message}");
+                        }
+                        finally
+                        {
                             bmp?.Dispose();
                             dst?.Dispose();
                         }
-                        catch (Exception e)
-                        {; }
 
 
 
@@ -822,7 +965,6 @@ namespace BusbarCompressionSystem.ViewModel
                                         correctionApplied);
                                 }
 
-                                GC.Collect();
                                 #endregion
                             }
                             else if (tool.TestMode == TestModes.尺寸测量)
@@ -897,7 +1039,6 @@ namespace BusbarCompressionSystem.ViewModel
                                     }
                                 }
 
-                                GC.Collect();
                                 #endregion
                             }
                             else if (tool.TestMode == TestModes.直线检测)
@@ -936,7 +1077,6 @@ namespace BusbarCompressionSystem.ViewModel
                                     writeLog($"直线检测异常[{tool.Name}]: {ex.Message}", false);
                                 }
 
-                                GC.Collect();
                                 #endregion
                             }
                         }
@@ -1188,9 +1328,60 @@ namespace BusbarCompressionSystem.ViewModel
                 // 部分工具完成后发生异常时，已准备的图片仍按本次路径归档。
                 if (imageBatch != null)
                 {
-                    StartAoiImageSave(imageBatch);
+                    try
+                    {
+                        StartAoiImageSave(imageBatch);
+                    }
+                    finally
+                    {
+                        imageBatch = null;
+                    }
                 }
                 convertedImage?.Dispose();
+                writePerfLog("AOI", "FRAME_COMPLETE", "AOI单帧处理完成", frameWatch.ElapsedMilliseconds,
+                    $"Command={frameCommand}, SN={frameProductSn}, PendingFrames={Interlocked.CompareExchange(ref _aoiPendingFrameCount, 0, 0)}");
+            }
+        }
+
+        /// <summary>
+        /// 在下一帧 AOI 工具检测开始前应用已发布并校验通过的模型候选（不做 SN 屏障，下一帧生效）。
+        /// 切换失败保留旧模型句柄并记录告警。
+        /// </summary>
+        private void ApplyPendingAoiPublishedModels()
+        {
+            var tools = DataModel.FaraVisionDataModel.Processmodel.Tools;
+            if (tools == null)
+            {
+                return;
+            }
+
+            foreach (ToolModel tool in tools)
+            {
+                if (tool?.ShapeMatch == null || !tool.ShapeMatch.HasPendingModel)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    bool applied = tool.ShapeMatch.ApplyPendingModel(out string applyError);
+                    if (applied)
+                    {
+                        writePerfLog("PUBLISH", "MODEL_SWITCH", "已发布模板模型在下一帧AOI生效", null,
+                            $"Tool{tool.Index}, Model={tool.ShapeMatch.LoadedModelPath}");
+                        writeLog($"[模板发布] Tool{tool.Index} 已发布模型在下一帧 AOI 生效", false);
+                    }
+                    else
+                    {
+                        writePerfLog("PUBLISH", "MODEL_SWITCH_FAILED", "已发布模板模型切换失败，保留旧模型", null,
+                            $"Tool{tool.Index}, Reason={applyError}");
+                        writeLog($"[模板发布] Tool{tool.Index} 模型切换失败，继续使用旧模型：{applyError}", true);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    WriteInteractionLog("PUBLISH", "MODEL_SWITCH", "异常", $"Tool{tool.Index} 切换已发布模型失败：{ex.Message}", null, ex);
+                }
             }
         }
 

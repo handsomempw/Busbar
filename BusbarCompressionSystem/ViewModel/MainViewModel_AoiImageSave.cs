@@ -11,9 +11,10 @@ namespace BusbarCompressionSystem.ViewModel
     public partial class MainViewModel
     {
         /// <summary>
-        /// 当前帧的后台编码、写盘任务。UI 线程在下一帧处理前等待它结束，内存中最多保留一批待保存图片。
+        /// 当前帧的后台编码、写盘任务；多批按相机接收顺序串行执行，不阻塞 AOI UI 检测入口。
         /// </summary>
-        private Task _aoiImageSaveTask;
+        private volatile Task _aoiImageSaveTask;
+        private readonly object _aoiImageSaveTaskLock = new object();
 
         /// <summary>
         /// 标准窗口退出时关闭 AOI 图像处理入口，随后等待当前存图任务释放图片。
@@ -124,14 +125,37 @@ namespace BusbarCompressionSystem.ViewModel
                 return;
             }
 
-            try
+            lock (_aoiImageSaveTaskLock)
             {
-                _aoiImageSaveTask = Task.Run(() => SaveAoiImageBatch(batch));
-            }
-            catch (Exception ex)
-            {
-                LogAoiImageSave($"后台调度失败，转为同步存图：{ex.Message}", true);
-                SaveAoiImageBatch(batch);
+                if (_aoiImageSavingStopped)
+                {
+                    batch.Dispose();
+                    return;
+                }
+                Task previousTask = _aoiImageSaveTask;
+                try
+                {
+                    _aoiImageSaveTask = Task.Run(async () =>
+                    {
+                        if (previousTask != null)
+                        {
+                            try
+                            {
+                                await previousTask.ConfigureAwait(false);
+                            }
+                            catch (Exception ex)
+                            {
+                                LogAoiImageSave($"上一批后台任务异常，继续按序保存：{ex.Message}", true);
+                            }
+                        }
+                        SaveAoiImageBatch(batch);
+                    });
+                }
+                catch (Exception ex)
+                {
+                    LogAoiImageSave($"后台调度失败，转为同步存图：{ex.Message}", true);
+                    SaveAoiImageBatch(batch);
+                }
             }
         }
 
@@ -195,7 +219,10 @@ namespace BusbarCompressionSystem.ViewModel
         /// <summary>标准窗口正常退出时停止接收 AOI 处理并收尾当前存图，适用软件既有的退出时限。</summary>
         private void StopAoiImageSaving()
         {
-            _aoiImageSavingStopped = true;
+            lock (_aoiImageSaveTaskLock)
+            {
+                _aoiImageSavingStopped = true;
+            }
             WaitForAoiImageSave("软件退出");
         }
 
